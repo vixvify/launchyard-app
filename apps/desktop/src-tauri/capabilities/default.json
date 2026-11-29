@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default permissions for the DevDeck desktop window",
+  "description": "Default permissions for the Launchyard desktop window",
   "windows": ["main"],
   "permissions": ["core:default", "dialog:default"]
 }

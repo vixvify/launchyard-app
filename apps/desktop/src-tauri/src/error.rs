@@ -11,14 +11,12 @@ pub enum AppError {
     ServiceNotFound(String),
     #[error("A project name is required.")]
     InvalidProjectName,
-    #[error("A project path is required.")]
+    #[error("{0}")]
     InvalidProjectPath(String),
     #[error("Every service needs a name and command.")]
     InvalidService,
     #[error("Port {0} is already being used.")]
     PortInUse(u16),
-    #[error("Process is already running.")]
-    ProcessAlreadyRunning,
     #[error("Process is still stopping.")]
     ProcessStillStopping,
     #[error("Docker Compose is not available: {0}")]
@@ -51,7 +49,6 @@ impl Serialize for AppError {
             Self::InvalidService => "invalid_service",
             Self::InvalidCommand(_) => "invalid_command",
             Self::PortInUse(_) => "port_in_use",
-            Self::ProcessAlreadyRunning => "process_already_running",
             Self::ProcessStillStopping => "process_still_stopping",
             Self::DockerNotAvailable(_) => "docker_not_available",
             Self::CommandFailed { .. } => "command_failed",

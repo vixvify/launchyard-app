@@ -34,12 +34,20 @@ pub async fn get_project_runtime(
 }
 
 #[tauri::command]
-pub fn get_service_logs(
+pub async fn get_service_logs(
     project_id: String,
     service_id: String,
     state: State<'_, AppState>,
 ) -> AppResult<Vec<ServiceLogEntry>> {
-    process_service::get_logs(&state, &project_id, &service_id)
+    let state = (*state).clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        process_service::get_logs(&state, &project_id, &service_id)
+    })
+    .await
+    .map_err(|error| AppError::CommandFailed {
+        command: "get service logs".into(),
+        message: error.to_string(),
+    })?
 }
 
 #[tauri::command]
@@ -151,12 +159,11 @@ pub async fn restart_service(
 pub async fn build_service(
     project_id: String,
     service_id: String,
-    app: AppHandle,
     state: State<'_, AppState>,
 ) -> AppResult<BuildResult> {
     let state = (*state).clone();
     tauri::async_runtime::spawn_blocking(move || {
-        process_service::build_service(&app, &state, &project_id, &service_id)
+        process_service::build_service(&state, &project_id, &service_id)
     })
     .await
     .map_err(|error| AppError::CommandFailed {

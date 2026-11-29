@@ -28,11 +28,18 @@ pub async fn update_project(
 ) -> AppResult<Project> {
     let state = (*state).clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let _operation = process_service::lock_operations(&state)?;
         let existing = project_service::get_project(&state, &project_id)?;
-        if project_configuration_changed(&existing, &input) {
-            process_service::stop_project(&app, &state, &project_id)?;
+        let changed = project_configuration_changed(&existing, &input);
+        if changed {
+            project_service::validate_update(&existing, &input)?;
+            process_service::stop_project_services(&app, &state, &project_id, false)?;
         }
-        project_service::update_project(&state, &project_id, input)
+        let saved = project_service::update_project(&state, &project_id, input)?;
+        if changed {
+            process_service::clear_project_runtime(&state, &project_id);
+        }
+        Ok(saved)
     })
     .await
     .map_err(|error| AppError::CommandFailed {
@@ -49,8 +56,11 @@ pub async fn remove_project(
 ) -> AppResult<()> {
     let state = (*state).clone();
     tauri::async_runtime::spawn_blocking(move || {
-        process_service::stop_project(&app, &state, &project_id)?;
-        project_service::remove_project(&state, &project_id)
+        let _operation = process_service::lock_operations(&state)?;
+        process_service::stop_project_services(&app, &state, &project_id, false)?;
+        project_service::remove_project(&state, &project_id)?;
+        process_service::clear_project_runtime(&state, &project_id);
+        Ok(())
     })
     .await
     .map_err(|error| AppError::CommandFailed {

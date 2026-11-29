@@ -39,11 +39,11 @@ pub fn run() {
             commands::system::open_service_url,
         ])
         .build(tauri::generate_context!())
-        .expect("error while running DevDeck")
+        .expect("error while running Launchyard")
         .run(|app_handle, event| {
             if matches!(event, RunEvent::Exit) {
                 if let Some(state) = app_handle.try_state::<state::AppState>() {
-                    let _ = services::process_service::stop_all(app_handle, &state);
+                    services::process_service::stop_managed_processes(&state);
                 }
             }
         });

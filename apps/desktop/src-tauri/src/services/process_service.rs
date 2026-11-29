@@ -1,10 +1,9 @@
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    BuildResult, DevDeckEvent, LogStream, PortStatus, ProjectCommandResult, ProjectRuntimeState,
-    RuntimeMode, Service, ServiceLogEntry, ServiceLogEvent, ServiceRuntimeState, ServiceStatus,
-    ServiceStatusEvent,
+    BuildResult, LogStream, PortStatus, ProjectCommandResult, ProjectRuntimeState, RuntimeMode,
+    Service, ServiceLogEntry, ServiceRuntimeState, ServiceStatus, ServiceStatusEvent,
 };
-use crate::services::{docker_service, port_service, project_service};
+use crate::services::{docker_service, port_service, process_tree, project_service};
 use crate::state::{key, AppState, ManagedProcess};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -13,6 +12,13 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
+
+pub fn lock_operations(state: &AppState) -> AppResult<std::sync::MutexGuard<'_, ()>> {
+    state
+        .operations
+        .lock()
+        .map_err(|_| AppError::Storage("Operation lock poisoned.".into()))
+}
 
 pub fn get_runtime(state: &AppState) -> AppResult<Vec<ProjectRuntimeState>> {
     let projects = project_service::get_projects(state)?;
@@ -27,30 +33,31 @@ pub fn get_project_runtime(state: &AppState, project_id: &str) -> AppResult<Proj
     let mut services = std::collections::HashMap::new();
     for service in &project.services {
         let mut runtime = get_service_runtime(state, project_id, service);
-        if docker_service::is_compose_up(&service.command) {
-            if let Ok(cwd) = resolve_working_directory(&project.path, service.cwd.as_deref()) {
-                match docker_service::is_running(&service.command, &cwd) {
-                    Ok(true) => {
-                        runtime =
-                            runtime_state(service, ServiceStatus::Running, RuntimeMode::Docker);
-                        runtime.port_status = port_status(service.port)?;
-                    }
-                    Ok(false) => {
+        let is_transition = matches!(
+            runtime.status,
+            ServiceStatus::Starting | ServiceStatus::Stopping
+        );
+        if docker_service::is_compose_up(&service.command) && !is_transition {
+            match resolve_working_directory(&project.path, service.cwd.as_deref())
+                .and_then(|cwd| docker_service::is_running(&service.command, &cwd))
+            {
+                Ok(true) => {
+                    runtime = runtime_state(service, ServiceStatus::Running, RuntimeMode::Docker);
+                    runtime.port_status = port_status(service.port).unwrap_or(None);
+                }
+                Ok(false) => {
+                    if runtime.status != ServiceStatus::Error {
                         runtime =
                             runtime_state(service, ServiceStatus::Stopped, RuntimeMode::Docker);
-                        runtime.port_status = service.port.map(|_| PortStatus::Available);
-                    }
-                    Err(error) => {
-                        runtime = runtime_state(service, ServiceStatus::Error, RuntimeMode::Docker);
-                        runtime.error = Some(error.to_string());
                     }
                 }
+                Err(error) => {
+                    runtime = runtime_state(service, ServiceStatus::Error, RuntimeMode::Docker);
+                    runtime.error = Some(error.to_string());
+                }
             }
-        }
-        if let Ok(mut guard) = state.inner.lock() {
-            guard
-                .runtime
-                .insert(key(project_id, &service.id), runtime.clone());
+        } else if runtime.status == ServiceStatus::Running {
+            runtime.port_status = port_status(service.port).unwrap_or(None);
         }
         services.insert(service.id.clone(), runtime);
     }
@@ -93,11 +100,32 @@ pub fn get_logs(
     project_id: &str,
     service_id: &str,
 ) -> AppResult<Vec<ServiceLogEntry>> {
-    project_service::get_project(state, project_id)?
+    let project = project_service::get_project(state, project_id)?;
+    let service = project
         .services
         .iter()
         .find(|service| service.id == service_id)
         .ok_or_else(|| AppError::ServiceNotFound(service_id.into()))?;
+    if docker_service::is_compose_up(&service.command) {
+        let cwd = resolve_working_directory(&project.path, service.cwd.as_deref())?;
+        let output = docker_service::logs(&service.command, &cwd)?;
+        return Ok([
+            (LogStream::Stdout, output.stdout),
+            (LogStream::Stderr, output.stderr),
+        ]
+        .into_iter()
+        .filter(|(_, bytes)| !bytes.is_empty())
+        .map(|(stream, bytes)| {
+            const MAX_BYTES: usize = 128 * 1024;
+            ServiceLogEntry {
+                timestamp: chrono_like_timestamp(),
+                stream,
+                message: String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(MAX_BYTES)..])
+                    .into_owned(),
+            }
+        })
+        .collect());
+    }
     let guard = state
         .inner
         .lock()
@@ -136,10 +164,15 @@ pub fn start_project(
     state: &AppState,
     project_id: &str,
 ) -> AppResult<ProjectRuntimeState> {
+    let _operation = lock_operations(state)?;
     let project = project_service::get_project(state, project_id)?;
-    for service in project.services {
-        start_service(app, state, project_id, &service.id)?;
+    let mut failures = Vec::new();
+    for service in &project.services {
+        if let Err(error) = start_service_inner(app, state, project_id, &service.id) {
+            failures.push(format!("{}: {error}", service.name));
+        }
     }
+    finish_batch("Start all", failures)?;
     get_project_runtime(state, project_id)
 }
 
@@ -148,37 +181,79 @@ pub fn stop_project(
     state: &AppState,
     project_id: &str,
 ) -> AppResult<ProjectRuntimeState> {
-    let project = project_service::get_project(state, project_id)?;
-    let docker_projects = project
-        .services
-        .iter()
-        .filter(|service| docker_service::is_compose_up(&service.command))
-        .map(|service| {
-            resolve_working_directory(&project.path, service.cwd.as_deref())
-                .map(|cwd| (service.command.clone(), cwd))
-        })
-        .collect::<AppResult<Vec<_>>>()?;
-
-    for service in &project.services {
-        stop_service(app, state, project_id, &service.id)?;
-    }
-
-    for (command, cwd) in docker_projects {
-        docker_service::down(&command, &cwd)?;
-    }
-
+    let _operation = lock_operations(state)?;
+    stop_project_services(app, state, project_id, true)?;
     get_project_runtime(state, project_id)
 }
 
-pub fn stop_all(app: &AppHandle, state: &AppState) -> AppResult<()> {
-    let projects = project_service::get_projects(state)?;
-    for project in projects {
-        stop_project(app, state, &project.id)?;
+pub fn stop_project_services(
+    app: &AppHandle,
+    state: &AppState,
+    project_id: &str,
+    explicit: bool,
+) -> AppResult<()> {
+    let project = project_service::get_project(state, project_id)?;
+    let mut failures = Vec::new();
+    for service in project.services.iter().rev() {
+        if !explicit
+            && docker_service::is_compose_up(&service.command)
+            && !matches!(
+                get_service_runtime(state, project_id, service).mode,
+                Some(RuntimeMode::Docker)
+            )
+        {
+            continue;
+        }
+        if let Err(error) = stop_service_inner(app, state, project_id, &service.id, explicit) {
+            failures.push(format!("{}: {error}", service.name));
+        }
     }
-    Ok(())
+    finish_batch("Stop all", failures)
+}
+
+pub fn clear_project_runtime(state: &AppState, project_id: &str) {
+    if let Ok(mut data) = state.inner.lock() {
+        let prefix = format!("{project_id}:");
+        data.runtime.retain(|key, _| !key.starts_with(&prefix));
+        data.logs.retain(|key, _| !key.starts_with(&prefix));
+        data.log_sessions.retain(|key, _| !key.starts_with(&prefix));
+        data.detected_ports
+            .retain(|key, _| !key.starts_with(&prefix));
+    }
+}
+
+fn finish_batch(command: &str, failures: Vec<String>) -> AppResult<()> {
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(AppError::CommandFailed {
+            command: command.into(),
+            message: failures.join("\n"),
+        })
+    }
+}
+
+pub fn stop_managed_processes(state: &AppState) {
+    if let Ok(guard) = state.inner.lock() {
+        let processes: Vec<_> = guard.processes.values().cloned().collect();
+        drop(guard);
+        for process in processes {
+            let _ = terminate_process(&process);
+        }
+    }
 }
 
 pub fn start_service(
+    app: &AppHandle,
+    state: &AppState,
+    project_id: &str,
+    service_id: &str,
+) -> AppResult<ServiceRuntimeState> {
+    let _operation = lock_operations(state)?;
+    start_service_inner(app, state, project_id, service_id)
+}
+
+fn start_service_inner(
     app: &AppHandle,
     state: &AppState,
     project_id: &str,
@@ -192,25 +267,15 @@ pub fn start_service(
         .cloned()
         .ok_or_else(|| AppError::ServiceNotFound(service_id.into()))?;
     let service_key = key(project_id, service_id);
-    let current = get_project_runtime(state, project_id)?
-        .services
-        .get(service_id)
-        .cloned()
-        .unwrap_or_else(|| get_service_runtime(state, project_id, &service));
-    if matches!(
-        current.status,
-        ServiceStatus::Running | ServiceStatus::Starting
-    ) {
-        return Err(AppError::ProcessAlreadyRunning);
-    }
-    if matches!(current.status, ServiceStatus::Stopping) {
-        return Err(AppError::ProcessStillStopping);
+    let current = get_service_runtime(state, project_id, &service);
+    if current.pid.is_some() {
+        return Ok(current);
     }
 
     let cwd = resolve_working_directory(&project.path, service.cwd.as_deref())?;
     let is_docker = docker_service::is_compose_up(&service.command);
     if is_docker {
-        match docker_service::is_running(&service.command, &cwd) {
+        match docker_service::requested_services_running(&service.command, &cwd) {
             Ok(true) => {
                 let mut running =
                     runtime_state(&service, ServiceStatus::Running, RuntimeMode::Docker);
@@ -230,7 +295,7 @@ pub fn start_service(
         }
     }
 
-    if let Some(port) = service.port {
+    if let Some(port) = service.port.filter(|_| !is_docker) {
         if let Err(error) = port_service::ensure_available(port) {
             let mut failed = runtime_state(&service, ServiceStatus::Error, RuntimeMode::Process);
             failed.port_status = Some(PortStatus::Occupied);
@@ -243,8 +308,10 @@ pub fn start_service(
     if is_docker {
         let starting = runtime_state(&service, ServiceStatus::Starting, RuntimeMode::Docker);
         set_runtime_state(app, state, project_id, starting);
-        let output = match docker_service::start(&service.command, &cwd) {
-            Ok(output) => output,
+        let started = match docker_service::start(&service.command, &cwd)
+            .and_then(|_| docker_service::requested_services_running(&service.command, &cwd))
+        {
+            Ok(started) => started,
             Err(error) => {
                 let mut failed = runtime_state(&service, ServiceStatus::Error, RuntimeMode::Docker);
                 failed.error = Some(error.to_string());
@@ -252,10 +319,9 @@ pub fn start_service(
                 return Err(error);
             }
         };
-        append_command_output(app, state, project_id, service_id, &output);
-        if !docker_service::is_running(&service.command, &cwd)? {
+        if !started {
             let message =
-                "Docker Compose completed, but no requested container is running.".to_string();
+                "Docker Compose completed, but not all requested services are running.".to_string();
             let mut failed = runtime_state(&service, ServiceStatus::Error, RuntimeMode::Docker);
             failed.error = Some(message.clone());
             set_runtime_state(app, state, project_id, failed);
@@ -265,7 +331,7 @@ pub fn start_service(
             });
         }
         let mut running = runtime_state(&service, ServiceStatus::Running, RuntimeMode::Docker);
-        running.port_status = port_status(service.port)?;
+        running.port_status = port_status(service.port).unwrap_or(None);
         set_runtime_state(app, state, project_id, running.clone());
         return Ok(running);
     }
@@ -280,9 +346,11 @@ pub fn start_service(
         }
     };
     let pid = child.id();
+    let tree = process_tree::ProcessTree::attach(&child);
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let child = Arc::new(Mutex::new(child));
+    let session = uuid::Uuid::new_v4().to_string();
     {
         let mut guard = state
             .inner
@@ -291,10 +359,15 @@ pub fn start_service(
         guard.processes.insert(
             service_key.clone(),
             ManagedProcess {
-                pid,
                 child: child.clone(),
+                tree,
             },
         );
+        guard.logs.remove(&service_key);
+        guard.detected_ports.remove(&service_key);
+        guard
+            .log_sessions
+            .insert(service_key.clone(), session.clone());
     }
     let mut starting = runtime_state(&service, ServiceStatus::Starting, RuntimeMode::Process);
     starting.pid = Some(pid);
@@ -303,26 +376,24 @@ pub fn start_service(
     if let Some(reader) = stdout {
         spawn_log_reader(
             reader,
-            app.clone(),
             state.clone(),
-            project_id.to_string(),
-            service_id.to_string(),
+            service_key.clone(),
+            session.clone(),
             LogStream::Stdout,
         );
     }
     if let Some(reader) = stderr {
         spawn_log_reader(
             reader,
-            app.clone(),
             state.clone(),
-            project_id.to_string(),
-            service_id.to_string(),
+            service_key,
+            session,
             LogStream::Stderr,
         );
     }
     let mut running = runtime_state(&service, ServiceStatus::Running, RuntimeMode::Process);
     running.pid = Some(pid);
-    running.port_status = port_status(service.port)?;
+    running.port_status = port_status(service.port).unwrap_or(None);
     set_runtime_state(app, state, project_id, running.clone());
     spawn_process_monitor(
         app.clone(),
@@ -340,6 +411,17 @@ pub fn stop_service(
     project_id: &str,
     service_id: &str,
 ) -> AppResult<ServiceRuntimeState> {
+    let _operation = lock_operations(state)?;
+    stop_service_inner(app, state, project_id, service_id, false)
+}
+
+fn stop_service_inner(
+    app: &AppHandle,
+    state: &AppState,
+    project_id: &str,
+    service_id: &str,
+    explicit: bool,
+) -> AppResult<ServiceRuntimeState> {
     let project = project_service::get_project(state, project_id)?;
     let service = project
         .services
@@ -348,46 +430,53 @@ pub fn stop_service(
         .cloned()
         .ok_or_else(|| AppError::ServiceNotFound(service_id.into()))?;
     let service_key = key(project_id, service_id);
-    let current = get_project_runtime(state, project_id)?
-        .services
-        .get(service_id)
-        .cloned()
-        .unwrap_or_else(|| get_service_runtime(state, project_id, &service));
-    let managed = state
-        .inner
-        .lock()
-        .map_err(|_| AppError::Storage("State lock poisoned.".into()))?
-        .processes
-        .get(&service_key)
-        .map(|process| (process.pid, process.child.clone()));
+    let current = get_service_runtime(state, project_id, &service);
+    let managed = {
+        let mut guard = state
+            .inner
+            .lock()
+            .map_err(|_| AppError::Storage("State lock poisoned.".into()))?;
+        let managed = guard.processes.get(&service_key).cloned();
+        let mut stopping = current.clone();
+        stopping.status = ServiceStatus::Stopping;
+        stopping.error = None;
+        if managed.is_some() {
+            guard.runtime.insert(service_key.clone(), stopping.clone());
+        }
+        managed.map(|process| (process, stopping))
+    };
 
-    if let Some((pid, child)) = managed {
-        if matches!(current.status, ServiceStatus::Stopping) {
+    if let Some((process, stopping)) = managed {
+        emit_runtime(app, project_id, &stopping);
+        let result =
+            terminate_process(&process).and_then(|_| wait_until_stopped(state, &service_key));
+        if let Err(error) = result {
+            let mut failed = current;
+            failed.status = ServiceStatus::Error;
+            failed.error = Some(error.to_string());
+            if let Ok(mut guard) = state.inner.lock() {
+                if guard.processes.contains_key(&service_key) {
+                    guard.runtime.insert(service_key, failed.clone());
+                    drop(guard);
+                    emit_runtime(app, project_id, &failed);
+                }
+            }
+            return Err(error);
+        }
+        return Ok(get_service_runtime(state, project_id, &service));
+    }
+
+    if docker_service::is_compose_up(&service.command) {
+        let cwd = resolve_working_directory(&project.path, service.cwd.as_deref())?;
+        let down = explicit && docker_service::targets_entire_project(&service.command);
+        if !down && !docker_service::is_running(&service.command, &cwd)? {
             return Ok(current);
         }
         let mut stopping = current.clone();
         stopping.status = ServiceStatus::Stopping;
         stopping.error = None;
         set_runtime_state(app, state, project_id, stopping);
-        terminate_process(pid, &child)?;
-        wait_until_stopped(state, &service_key);
-        let mut stopped = runtime_state(&service, ServiceStatus::Stopped, RuntimeMode::Process);
-        stopped.port_status = service.port.map(|_| PortStatus::Available);
-        set_runtime_state(app, state, project_id, stopped.clone());
-        return Ok(stopped);
-    }
-
-    if matches!(current.mode, Some(RuntimeMode::Docker))
-        && !matches!(current.status, ServiceStatus::Stopped)
-    {
-        let mut stopping = current.clone();
-        stopping.status = ServiceStatus::Stopping;
-        stopping.error = None;
-        set_runtime_state(app, state, project_id, stopping);
-        match docker_service::stop(
-            &service.command,
-            &resolve_working_directory(&project.path, service.cwd.as_deref())?,
-        ) {
+        match docker_service::stop(&service.command, &cwd, down) {
             Ok(()) => {
                 let mut stopped =
                     runtime_state(&service, ServiceStatus::Stopped, RuntimeMode::Docker);
@@ -405,7 +494,7 @@ pub fn stop_service(
         }
     }
 
-    Ok(current)
+    Ok(get_service_runtime(state, project_id, &service))
 }
 
 pub fn restart_service(
@@ -414,16 +503,17 @@ pub fn restart_service(
     project_id: &str,
     service_id: &str,
 ) -> AppResult<ServiceRuntimeState> {
-    let _ = stop_service(app, state, project_id, service_id)?;
-    start_service(app, state, project_id, service_id)
+    let _operation = lock_operations(state)?;
+    stop_service_inner(app, state, project_id, service_id, false)?;
+    start_service_inner(app, state, project_id, service_id)
 }
 
 pub fn build_service(
-    app: &AppHandle,
     state: &AppState,
     project_id: &str,
     service_id: &str,
 ) -> AppResult<BuildResult> {
+    let _operation = lock_operations(state)?;
     let project = project_service::get_project(state, project_id)?;
     let service = project
         .services
@@ -441,15 +531,15 @@ pub fn build_service(
     let output = if configured_command.is_none() && is_docker {
         docker_service::build(&service.command, &cwd)?
     } else {
-        let child = spawn_process(command, &cwd)?;
-        child
-            .wait_with_output()
-            .map_err(|error| AppError::CommandFailed {
-                command: command.into(),
-                message: error.to_string(),
-            })?
+        process_tree::capture(
+            &mut service_command(command, &cwd)?,
+            Duration::from_secs(30 * 60),
+        )
+        .map_err(|error| AppError::CommandFailed {
+            command: command.into(),
+            message: error.to_string(),
+        })?
     };
-    append_command_output(app, state, project_id, service_id, &output);
     let output_text = command_output_text(&output);
     if !output.status.success() {
         return Err(AppError::CommandFailed {
@@ -474,6 +564,7 @@ fn runtime_state(
 ) -> ServiceRuntimeState {
     ServiceRuntimeState {
         service_id: service.id.clone(),
+        detected_port: None,
         status: status.clone(),
         mode: Some(mode),
         pid: None,
@@ -491,16 +582,18 @@ fn runtime_state(
 
 fn get_service_runtime(
     state: &AppState,
-    _project_id: &str,
+    project_id: &str,
     service: &Service,
 ) -> ServiceRuntimeState {
-    let runtime = state
-        .inner
-        .lock()
-        .ok()
-        .and_then(|guard| guard.runtime.get(&key(_project_id, &service.id)).cloned());
+    let runtime = state.inner.lock().ok().and_then(|guard| {
+        let service_key = key(project_id, &service.id);
+        let mut runtime = guard.runtime.get(&service_key)?.clone();
+        runtime.detected_port = guard.detected_ports.get(&service_key).copied();
+        Some(runtime)
+    });
     runtime.unwrap_or_else(|| ServiceRuntimeState {
         service_id: service.id.clone(),
+        detected_port: None,
         status: ServiceStatus::Stopped,
         mode: None,
         pid: None,
@@ -516,6 +609,15 @@ fn set_runtime_state(
     project_id: &str,
     runtime: ServiceRuntimeState,
 ) {
+    if let Ok(mut guard) = state.inner.lock() {
+        guard
+            .runtime
+            .insert(key(project_id, &runtime.service_id), runtime.clone());
+    }
+    emit_runtime(app, project_id, &runtime);
+}
+
+fn emit_runtime(app: &AppHandle, project_id: &str, runtime: &ServiceRuntimeState) {
     let event = ServiceStatusEvent {
         event_type: "service:status",
         project_id: project_id.to_string(),
@@ -524,73 +626,56 @@ fn set_runtime_state(
         pid: runtime.pid,
         error: runtime.error.clone(),
     };
-    if let Ok(mut guard) = state.inner.lock() {
-        guard
-            .runtime
-            .insert(key(project_id, &runtime.service_id), runtime);
-    }
-    let _ = app.emit("service:status", DevDeckEvent::Status(event));
+    let _ = app.emit("service:status", event);
 }
 
 fn append_log(
-    app: &AppHandle,
     state: &AppState,
-    project_id: &str,
-    service_id: &str,
+    service_key: &str,
+    session: &str,
     stream: LogStream,
     message: String,
 ) {
     if message.is_empty() {
         return;
     }
-    let timestamp = chrono_like_timestamp();
+    let port = detect_local_port(&message);
     let entry = ServiceLogEntry {
-        timestamp: timestamp.clone(),
-        stream: stream.clone(),
-        message: message.clone(),
+        timestamp: chrono_like_timestamp(),
+        stream,
+        message,
     };
     if let Ok(mut guard) = state.inner.lock() {
-        let entries = guard.logs.entry(key(project_id, service_id)).or_default();
+        if guard.log_sessions.get(service_key).map(String::as_str) != Some(session) {
+            return;
+        }
+        if let Some(port) = port {
+            guard.detected_ports.insert(service_key.into(), port);
+        }
+        let entries = guard.logs.entry(service_key.into()).or_default();
         entries.push(entry);
         if entries.len() > 500 {
             let excess = entries.len() - 500;
             entries.drain(0..excess);
         }
     }
-    let event = ServiceLogEvent {
-        event_type: "service:log",
-        project_id: project_id.to_string(),
-        service_id: service_id.to_string(),
-        timestamp,
-        stream,
-        message,
-    };
-    let _ = app.emit("service:log", DevDeckEvent::Log(event));
 }
 
-fn append_command_output(
-    app: &AppHandle,
-    state: &AppState,
-    project_id: &str,
-    service_id: &str,
-    output: &std::process::Output,
-) {
-    append_log(
-        app,
-        state,
-        project_id,
-        service_id,
-        LogStream::Stdout,
-        String::from_utf8_lossy(&output.stdout).to_string(),
-    );
-    append_log(
-        app,
-        state,
-        project_id,
-        service_id,
-        LogStream::Stderr,
-        String::from_utf8_lossy(&output.stderr).to_string(),
-    );
+fn detect_local_port(message: &str) -> Option<u16> {
+    ["localhost:", "127.0.0.1:", "0.0.0.0:", "[::1]:"]
+        .into_iter()
+        .find_map(|host| {
+            message.match_indices(host).find_map(|(start, _)| {
+                if message[..start].ends_with(|character: char| {
+                    character.is_ascii_alphanumeric() || matches!(character, '.' | '-')
+                }) {
+                    return None;
+                }
+                let rest = &message[start + host.len()..];
+                let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+                rest[..digits].parse::<u16>().ok().filter(|port| *port != 0)
+            })
+        })
 }
 
 fn command_output_text(output: &std::process::Output) -> String {
@@ -607,24 +692,34 @@ fn command_output_text(output: &std::process::Output) -> String {
 
 fn spawn_log_reader<R: Read + Send + 'static>(
     reader: R,
-    app: AppHandle,
     state: AppState,
-    project_id: String,
-    service_id: String,
+    service_key: String,
+    session: String,
     stream: LogStream,
 ) {
     thread::spawn(move || {
-        for line in BufReader::new(reader).lines().map_while(Result::ok) {
-            append_log(
-                &app,
-                &state,
-                &project_id,
-                &service_id,
-                stream.clone(),
-                format!("{line}\n"),
-            );
-        }
+        read_output(reader, |message| {
+            append_log(&state, &service_key, &session, stream.clone(), message);
+        });
     });
+}
+
+fn read_output(reader: impl Read, mut record: impl FnMut(String)) {
+    const MAX_ENTRY_BYTES: u64 = 8 * 1024;
+    let mut reader = BufReader::new(reader);
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        match reader
+            .by_ref()
+            .take(MAX_ENTRY_BYTES)
+            .read_until(b'\n', &mut bytes)
+        {
+            Ok(0) => break,
+            Ok(_) => record(String::from_utf8_lossy(&bytes).into_owned()),
+            Err(_) => break,
+        }
+    }
 }
 
 fn spawn_process_monitor(
@@ -634,10 +729,6 @@ fn spawn_process_monitor(
     service: Service,
     child: Arc<Mutex<Child>>,
 ) {
-    let app_for_monitor = app.clone();
-    let state_for_monitor = state.clone();
-    let project_for_monitor = project_id.clone();
-    let service_for_monitor = service.clone();
     thread::spawn(move || {
         let result = loop {
             let process_state = child
@@ -650,142 +741,56 @@ fn spawn_process_monitor(
                 None => break None,
             }
         };
-        let service_key = key(&project_for_monitor, &service_for_monitor.id);
-        let was_stopping = state_for_monitor
-            .inner
-            .lock()
-            .ok()
-            .and_then(|guard| {
-                guard
-                    .runtime
-                    .get(&service_key)
-                    .map(|runtime| matches!(runtime.status, ServiceStatus::Stopping))
-            })
-            .unwrap_or(false);
-        let mut runtime = get_service_runtime(
-            &state_for_monitor,
-            &project_for_monitor,
-            &service_for_monitor,
-        );
-        runtime.status = if was_stopping
-            || result
-                .as_ref()
-                .map(|status| status.success())
-                .unwrap_or(false)
-        {
-            ServiceStatus::Stopped
-        } else {
-            ServiceStatus::Error
-        };
-        runtime.pid = None;
-        runtime.port_status = service_for_monitor.port.map(|_| PortStatus::Available);
-        if matches!(runtime.status, ServiceStatus::Error) {
-            runtime.error = Some("Process exited unexpectedly.".into());
-        }
-        if let Ok(mut guard) = state_for_monitor.inner.lock() {
-            guard.processes.remove(&service_key);
-        }
-        set_runtime_state(
-            &app_for_monitor,
-            &state_for_monitor,
-            &project_for_monitor,
-            runtime,
-        );
-    });
-    if let Some(port) = service.port {
-        let app_for_port = app.clone();
-        let state_for_port = state.clone();
-        let project_for_port = project_id.clone();
-        let service_for_port = service.clone();
-        thread::spawn(move || {
-            if let Ok(listening) = port_service::wait_for_listening(port, 12) {
-                let mut runtime =
-                    get_service_runtime(&state_for_port, &project_for_port, &service_for_port);
-                if matches!(
-                    runtime.status,
-                    ServiceStatus::Running | ServiceStatus::Starting
-                ) {
-                    runtime.port_status = Some(if listening {
-                        PortStatus::Listening
-                    } else {
-                        PortStatus::Available
-                    });
-                    set_runtime_state(&app_for_port, &state_for_port, &project_for_port, runtime);
-                }
+        let service_key = key(&project_id, &service.id);
+        if let Ok(mut guard) = state.inner.lock() {
+            let was_stopping = guard
+                .runtime
+                .get(&service_key)
+                .is_some_and(|runtime| runtime.status == ServiceStatus::Stopping);
+            let mut runtime = runtime_state(&service, ServiceStatus::Stopped, RuntimeMode::Process);
+            if !was_stopping && !result.is_some_and(|status| status.success()) {
+                runtime.status = ServiceStatus::Error;
+                runtime.error = Some(match result {
+                    Some(status) => format!("Process exited ({status})."),
+                    None => "Could not read the process exit status.".into(),
+                });
             }
-        });
-    }
+            guard.processes.remove(&service_key);
+            guard.runtime.insert(service_key, runtime.clone());
+            drop(guard);
+            emit_runtime(&app, &project_id, &runtime);
+        }
+    });
 }
 
-fn wait_until_stopped(state: &AppState, service_key: &str) {
-    for _ in 0..80 {
-        let stopped = state
+fn wait_until_stopped(state: &AppState, service_key: &str) -> AppResult<()> {
+    for _ in 0..120 {
+        let running = state
             .inner
             .lock()
-            .ok()
-            .and_then(|guard| {
-                guard.runtime.get(service_key).map(|runtime| {
-                    matches!(
-                        runtime.status,
-                        ServiceStatus::Stopped | ServiceStatus::Error
-                    )
-                })
-            })
-            .unwrap_or(true);
-        if stopped {
-            return;
+            .map_err(|_| AppError::Storage("State lock poisoned.".into()))?
+            .processes
+            .contains_key(service_key);
+        if !running {
+            return Ok(());
         }
         thread::sleep(Duration::from_millis(25));
     }
+    Err(AppError::ProcessStillStopping)
 }
 
-fn terminate_process(pid: u32, child: &Arc<Mutex<Child>>) -> AppResult<()> {
-    if cfg!(windows) {
-        let mut taskkill = Command::new("taskkill.exe");
-        configure_hidden(&mut taskkill);
-        let output = taskkill
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .output()?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            kill_child_fallback(child, format!("taskkill /PID {pid} /T /F"))
-        }
-    } else {
-        let status = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .status()?;
-        if status.success() {
-            Ok(())
-        } else {
-            kill_child_fallback(child, format!("kill -TERM {pid}"))
-        }
-    }
-}
-
-fn kill_child_fallback(child: &Arc<Mutex<Child>>, command: String) -> AppResult<()> {
-    let mut process = child
+fn terminate_process(process: &ManagedProcess) -> AppResult<()> {
+    let mut child = process
+        .child
         .lock()
         .map_err(|_| AppError::Storage("Process lock poisoned.".into()))?;
-    match process.try_wait() {
-        Ok(Some(_)) => Ok(()),
-        Ok(None) => process.kill().map_err(|error| AppError::CommandFailed {
-            command,
+    process
+        .tree
+        .terminate(&mut child)
+        .map_err(|error| AppError::CommandFailed {
+            command: format!("stop process {}", child.id()),
             message: error.to_string(),
-        }),
-        Err(error) => Err(AppError::CommandFailed {
-            command,
-            message: error.to_string(),
-        }),
-    }
-}
-
-fn configure_hidden(command: &mut Command) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
+        })
 }
 
 fn resolve_working_directory(project_path: &str, cwd: Option<&str>) -> AppResult<PathBuf> {
@@ -820,35 +825,47 @@ fn port_status(port: Option<u16>) -> AppResult<Option<PortStatus>> {
 }
 
 fn spawn_process(command: &str, cwd: &Path) -> AppResult<Child> {
+    service_command(command, cwd)?
+        .spawn()
+        .map_err(|error| AppError::CommandFailed {
+            command: command.into(),
+            message: if error.kind() == std::io::ErrorKind::NotFound {
+                format!("Executable not found on PATH: {command}")
+            } else {
+                error.to_string()
+            },
+        })
+}
+
+fn service_command(command: &str, cwd: &Path) -> AppResult<Command> {
     let tokens = tokenize_command(command)?;
     let (program, args) = tokens
         .split_first()
         .ok_or_else(|| AppError::InvalidCommand(command.into()))?;
     let program = windows_program(program);
-    let mut process = Command::new(program);
+    let mut process = Command::new(&program);
     process
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        process.creation_flags(0x08000000);
-    }
-    process.spawn().map_err(|error| AppError::CommandFailed {
-        command: command.into(),
-        message: error.to_string(),
-    })
+    process_tree::configure_service(&mut process);
+    Ok(process)
 }
 
 fn spawn_shell_command(command: &str, cwd: &Path) -> AppResult<std::process::Output> {
-    let mut process = if cfg!(windows) {
+    #[cfg(windows)]
+    let mut process = {
+        use std::os::windows::process::CommandExt;
         let mut shell = Command::new("cmd.exe");
-        shell.args(["/D", "/S", "/C", command]);
         shell
-    } else {
+            .args(["/D", "/S", "/C"])
+            .raw_arg(format!("\"{command}\""));
+        shell
+    };
+    #[cfg(not(windows))]
+    let mut process = {
         let mut shell = Command::new("sh");
         shell.args(["-lc", command]);
         shell
@@ -858,10 +875,11 @@ fn spawn_shell_command(command: &str, cwd: &Path) -> AppResult<std::process::Out
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    configure_hidden(&mut process);
-    process.output().map_err(|error| AppError::CommandFailed {
-        command: command.into(),
-        message: error.to_string(),
+    process_tree::capture(&mut process, Duration::from_secs(15 * 60)).map_err(|error| {
+        AppError::CommandFailed {
+            command: command.into(),
+            message: error.to_string(),
+        }
     })
 }
 
@@ -922,6 +940,36 @@ mod tests {
     }
 
     #[test]
+    fn captures_real_output_after_non_utf8_and_preserves_line_endings() {
+        let mut messages = Vec::new();
+        read_output(&b"first\r\n\xff\nlast"[..], |message| {
+            messages.push(message)
+        });
+        assert_eq!(messages, ["first\r\n", "\u{fffd}\n", "last"]);
+    }
+
+    #[test]
+    fn detects_only_valid_local_ports() {
+        assert_eq!(
+            detect_local_port("Local: http://localhost:5173/"),
+            Some(5173)
+        );
+        assert_eq!(detect_local_port("http://[::1]:3000"), Some(3000));
+        assert_eq!(detect_local_port("https://notlocalhost:3000"), None);
+        assert_eq!(detect_local_port("localhost:65536"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn runs_windows_shell_pipelines_and_preserves_quoted_arguments() {
+        let cwd = std::env::current_dir().expect("current directory");
+        let output = spawn_shell_command(r#"echo devdeck test|findstr /C:"devdeck test""#, &cwd)
+            .expect("run Windows pipeline");
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("devdeck test"));
+    }
+
+    #[test]
     fn terminate_process_stops_the_managed_child() {
         let mut process = if cfg!(windows) {
             let mut command = Command::new("cmd.exe");
@@ -936,10 +984,16 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let child = Arc::new(Mutex::new(process.spawn().expect("spawn test process")));
-        let pid = child.lock().expect("lock test child").id();
+        process_tree::configure_service(&mut process);
+        let child = process.spawn().expect("spawn test process");
+        let tree = process_tree::ProcessTree::attach(&child);
+        let child = Arc::new(Mutex::new(child));
 
-        terminate_process(pid, &child).expect("terminate test process");
+        terminate_process(&ManagedProcess {
+            child: child.clone(),
+            tree,
+        })
+        .expect("terminate test process");
         for _ in 0..40 {
             if child
                 .lock()

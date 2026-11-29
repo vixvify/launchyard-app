@@ -5,7 +5,9 @@ use crate::error::{AppError, AppResult};
 #[tauri::command]
 pub fn open_service_url(port: u16) -> AppResult<()> {
     if port == 0 {
-        return Err(AppError::InvalidCommand("A service URL needs a valid port.".into()));
+        return Err(AppError::InvalidCommand(
+            "A service URL needs a valid port.".into(),
+        ));
     }
 
     let url = format!("http://localhost:{port}");
@@ -29,8 +31,11 @@ pub fn open_service_url(port: u16) -> AppResult<()> {
         command.creation_flags(0x08000000);
     }
 
-    command.spawn().map(|_| ()).map_err(|error| AppError::CommandFailed {
-        command: format!("open {url}"),
-        message: error.to_string(),
-    })
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| AppError::CommandFailed {
+            command: format!("open {url}"),
+            message: error.to_string(),
+        })
 }

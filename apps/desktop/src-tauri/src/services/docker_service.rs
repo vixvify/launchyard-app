@@ -1,41 +1,78 @@
 use crate::error::{AppError, AppResult};
 use crate::services::process_service::tokenize_command;
+use crate::services::process_tree;
 use std::path::Path;
 use std::process::{Command, Output};
+use std::time::Duration;
 
 pub fn is_compose_up(command: &str) -> bool {
     let Ok(tokens) = tokenize_command(command) else {
         return false;
     };
-    compose_command_start(&tokens).is_some()
-        && tokens.iter().any(|token| token.eq_ignore_ascii_case("up"))
+    compose_indices(&tokens).is_some()
+}
+
+pub fn targets_entire_project(command: &str) -> bool {
+    tokenize_command(command).ok().is_some_and(|tokens| {
+        compose_indices(&tokens).is_some_and(|(_, up)| service_names(&tokens[up + 1..]).is_empty())
+    })
 }
 
 pub fn is_running(command: &str, cwd: &Path) -> AppResult<bool> {
-    let output = run_compose(command, cwd, ComposeAction::Status)?;
-    Ok(output.status.success() && !String::from_utf8_lossy(&output.stdout).trim().is_empty())
+    Ok(!running_services(command, cwd)?.is_empty())
 }
 
-pub fn start(command: &str, cwd: &Path) -> AppResult<Output> {
-    let output = run_compose(command, cwd, ComposeAction::Start)?;
+pub fn requested_services_running(command: &str, cwd: &Path) -> AppResult<bool> {
+    let tokens = tokenize_command(command)?;
+    let (_, up) =
+        compose_indices(&tokens).ok_or_else(|| AppError::InvalidCommand(command.into()))?;
+    let requested = service_names(&tokens[up + 1..]);
+    let running = running_services(command, cwd)?;
+    Ok(!running.is_empty() && requested.iter().all(|name| running.contains(name)))
+}
+
+fn running_services(command: &str, cwd: &Path) -> AppResult<Vec<String>> {
+    let output = run_compose(command, cwd, ComposeAction::Status)?;
+    if !output.status.success() {
+        return Err(command_error(command, &output));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+pub fn logs(command: &str, cwd: &Path) -> AppResult<Output> {
+    let output = run_compose(command, cwd, ComposeAction::Logs)?;
     if output.status.success() {
         Ok(output)
+    } else {
+        Err(command_error(command, &output))
+    }
+}
+
+pub fn start(command: &str, cwd: &Path) -> AppResult<()> {
+    let output = run_compose(command, cwd, ComposeAction::Start)?;
+    if output.status.success() {
+        Ok(())
     } else {
         Err(command_error(command, &output))
     }
 }
 
 pub fn build(command: &str, cwd: &Path) -> AppResult<Output> {
-    let output = run_compose(command, cwd, ComposeAction::Build)?;
-    if output.status.success() {
-        Ok(output)
-    } else {
-        Err(command_error(command, &output))
-    }
+    run_compose(command, cwd, ComposeAction::Build)
 }
 
-pub fn stop(command: &str, cwd: &Path) -> AppResult<()> {
-    let output = run_compose(command, cwd, ComposeAction::Stop)?;
+pub fn stop(command: &str, cwd: &Path, down: bool) -> AppResult<()> {
+    let action = if down {
+        ComposeAction::Down
+    } else {
+        ComposeAction::Stop
+    };
+    let output = run_compose(command, cwd, action)?;
     if !output.status.success() {
         return Err(command_error(command, &output));
     }
@@ -66,23 +103,10 @@ pub fn stop(command: &str, cwd: &Path) -> AppResult<()> {
     })
 }
 
-pub fn down(command: &str, cwd: &Path) -> AppResult<()> {
-    let output = run_compose(command, cwd, ComposeAction::Down)?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(command_error(command, &output))
-    }
-}
-
 fn run_compose(command: &str, cwd: &Path, action: ComposeAction) -> AppResult<Output> {
     let tokens = tokenize_command(command)?;
-    let command_start =
-        compose_command_start(&tokens).ok_or_else(|| AppError::InvalidCommand(command.into()))?;
-    let up_index = tokens
-        .iter()
-        .position(|token| token.eq_ignore_ascii_case("up"))
-        .ok_or_else(|| AppError::InvalidCommand(command.into()))?;
+    let (command_start, up_index) =
+        compose_indices(&tokens).ok_or_else(|| AppError::InvalidCommand(command.into()))?;
     let mut args = tokens[command_start..up_index].to_vec();
     match action {
         ComposeAction::Start => {
@@ -106,7 +130,15 @@ fn run_compose(command: &str, cwd: &Path, action: ComposeAction) -> AppResult<Ou
         }
         ComposeAction::Down => {
             args.push("down".into());
-            args.push("--remove-orphans".into());
+        }
+        ComposeAction::Logs => {
+            args.extend([
+                "logs".into(),
+                "--no-color".into(),
+                "--tail".into(),
+                "200".into(),
+            ]);
+            args.extend(service_names(&tokens[up_index + 1..]));
         }
         ComposeAction::Kill => {
             args.push("kill".into());
@@ -121,20 +153,23 @@ fn run_compose(command: &str, cwd: &Path, action: ComposeAction) -> AppResult<Ou
             args.extend(service_names(&tokens[up_index + 1..]));
         }
     }
-    if !matches!(action, ComposeAction::Start) {
-        args.retain(|argument| argument != "-d" && argument != "--detach");
-    }
-
     let mut process = Command::new(command_program(&tokens));
     process
         .args(compose_args(&args, command_start == 2))
         .current_dir(cwd);
-    configure_hidden(&mut process);
-    process.output().map_err(|error| {
+    let timeout = match action {
+        ComposeAction::Status | ComposeAction::Logs => 8,
+        ComposeAction::Build => 30 * 60,
+        _ => 120,
+    };
+    process_tree::capture(&mut process, Duration::from_secs(timeout)).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             AppError::DockerNotAvailable(error.to_string())
         } else {
-            error.into()
+            AppError::CommandFailed {
+                command: command.into(),
+                message: error.to_string(),
+            }
         }
     })
 }
@@ -147,7 +182,17 @@ fn service_names(tokens: &[String]) -> Vec<String> {
             skip_next = false;
             continue;
         }
-        if matches!(token.as_str(), "--scale" | "--pull" | "--timeout") {
+        if matches!(
+            token.as_str(),
+            "--scale"
+                | "--pull"
+                | "--timeout"
+                | "-t"
+                | "--wait-timeout"
+                | "--attach"
+                | "--no-attach"
+                | "--exit-code-from"
+        ) {
             skip_next = true;
             continue;
         }
@@ -157,6 +202,29 @@ fn service_names(tokens: &[String]) -> Vec<String> {
         names.push(token.clone());
     }
     names
+}
+
+fn compose_indices(tokens: &[String]) -> Option<(usize, usize)> {
+    let start = compose_command_start(tokens)?;
+    let mut index = start;
+    while let Some(token) = tokens.get(index) {
+        match token.as_str() {
+            "up" => return Some((start, index)),
+            "-f"
+            | "--file"
+            | "-p"
+            | "--project-name"
+            | "--project-directory"
+            | "--env-file"
+            | "--profile"
+            | "--parallel"
+            | "--progress"
+            | "--ansi" => index += 2,
+            flag if flag.starts_with('-') => index += 1,
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn compose_command_start(tokens: &[String]) -> Option<usize> {
@@ -211,18 +279,13 @@ fn command_program(tokens: &[String]) -> &'static str {
     }
 }
 
-fn configure_hidden(command: &mut Command) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-}
-
 fn command_error(command: &str, output: &Output) -> AppError {
     let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    if message.to_ascii_lowercase().contains("not recognized")
-        || message.to_ascii_lowercase().contains("cannot find")
+    let normalized = message.to_ascii_lowercase();
+    if normalized.contains("not recognized")
+        || normalized.contains("cannot connect to the docker daemon")
+        || normalized.contains("failed to connect to the docker api")
+        || normalized.contains("npipe:")
     {
         AppError::DockerNotAvailable(message)
     } else {
@@ -241,6 +304,7 @@ enum ComposeAction {
     Kill,
     Build,
     Stop,
+    Logs,
 }
 
 #[cfg(test)]
@@ -272,5 +336,19 @@ mod tests {
 
         let tokens = tokenize_command("docker compose up -d backend proxy").expect("parse command");
         assert_eq!(service_names(&tokens[3..]), vec!["backend", "proxy"]);
+    }
+
+    #[test]
+    fn respects_compose_flags_and_service_scope() {
+        assert!(is_compose_up(
+            "docker compose -p up up --wait-timeout 30 db"
+        ));
+        assert!(!is_compose_up("docker compose logs up"));
+        assert!(!targets_entire_project(
+            "docker compose up --wait-timeout 30 db"
+        ));
+        assert!(targets_entire_project(
+            "docker compose up --wait-timeout 30"
+        ));
     }
 }

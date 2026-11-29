@@ -35,6 +35,7 @@ export type PortStatus = "unknown" | "checking" | "listening" | "available" | "o
 
 export interface ServiceRuntimeState {
   serviceId: string;
+  detectedPort?: number;
   status: ServiceStatus;
   mode?: RuntimeMode;
   pid?: number;
@@ -84,12 +85,6 @@ export interface ServiceLogEntry {
   message: string;
 }
 
-export interface ServiceLogEvent extends ServiceLogEntry {
-  type: "service:log";
-  projectId: string;
-  serviceId: string;
-}
-
 export interface ServiceStatusEvent {
   type: "service:status";
   projectId: string;
@@ -98,5 +93,3 @@ export interface ServiceStatusEvent {
   pid?: number;
   error?: string;
 }
-
-export type DevDeckEvent = ServiceLogEvent | ServiceStatusEvent;

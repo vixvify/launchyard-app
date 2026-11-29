@@ -84,7 +84,7 @@ pub struct ProjectCommandResult {
     pub success: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ServiceStatus {
     Stopped,
@@ -115,6 +115,8 @@ pub enum PortStatus {
 #[serde(rename_all = "camelCase")]
 pub struct ServiceRuntimeState {
     pub service_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detected_port: Option<u16>,
     pub status: ServiceStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<RuntimeMode>,
@@ -153,18 +155,6 @@ pub enum LogStream {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ServiceLogEvent {
-    #[serde(rename = "type")]
-    pub event_type: &'static str,
-    pub project_id: String,
-    pub service_id: String,
-    pub timestamp: String,
-    pub stream: LogStream,
-    pub message: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ServiceStatusEvent {
     #[serde(rename = "type")]
     pub event_type: &'static str,
@@ -175,11 +165,4 @@ pub struct ServiceStatusEvent {
     pub pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(untagged)]
-pub enum DevDeckEvent {
-    Log(ServiceLogEvent),
-    Status(ServiceStatusEvent),
 }

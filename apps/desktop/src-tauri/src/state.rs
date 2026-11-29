@@ -1,13 +1,16 @@
 use crate::error::{AppError, AppResult};
 use crate::models::{Project, ServiceLogEntry, ServiceRuntimeState};
+use crate::services::process_tree::ProcessTree;
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::Child;
 use std::sync::{Arc, Mutex};
 
+#[derive(Clone)]
 pub struct ManagedProcess {
-    pub pid: u32,
     pub child: Arc<Mutex<Child>>,
+    pub tree: ProcessTree,
 }
 
 pub struct AppStateData {
@@ -16,11 +19,14 @@ pub struct AppStateData {
     pub processes: HashMap<String, ManagedProcess>,
     pub runtime: HashMap<String, ServiceRuntimeState>,
     pub logs: HashMap<String, Vec<ServiceLogEntry>>,
+    pub log_sessions: HashMap<String, String>,
+    pub detected_ports: HashMap<String, u16>,
 }
 
 #[derive(Clone)]
 pub struct AppState {
     pub inner: Arc<Mutex<AppStateData>>,
+    pub operations: Arc<Mutex<()>>,
 }
 
 impl AppState {
@@ -36,27 +42,50 @@ impl AppState {
             std::fs::create_dir_all(parent)?;
         }
 
-        let state = Self {
+        Ok(Self {
+            operations: Arc::new(Mutex::new(())),
             inner: Arc::new(Mutex::new(AppStateData {
                 project_file,
                 projects,
                 processes: HashMap::new(),
                 runtime: HashMap::new(),
                 logs: HashMap::new(),
+                log_sessions: HashMap::new(),
+                detected_ports: HashMap::new(),
             })),
-        };
-        state.persist()?;
-        Ok(state)
+        })
     }
 
-    pub fn persist(&self) -> AppResult<()> {
-        let guard = self
+    pub fn edit_projects<T>(
+        &self,
+        edit: impl FnOnce(&mut Vec<Project>) -> AppResult<T>,
+    ) -> AppResult<T> {
+        let mut guard = self
             .inner
             .lock()
             .map_err(|_| AppError::Storage("State lock poisoned.".into()))?;
-        let contents = serde_json::to_string_pretty(&guard.projects)?;
-        std::fs::write(&guard.project_file, format!("{contents}\n"))?;
-        Ok(())
+        let mut projects = guard.projects.clone();
+        let result = edit(&mut projects)?;
+        let contents = serde_json::to_string_pretty(&projects)?;
+        let temporary = guard
+            .project_file
+            .with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&temporary)?;
+            writeln!(file, "{contents}")?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&temporary, &guard.project_file)
+        })();
+        if let Err(error) = write_result {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(AppError::Storage(error.to_string()));
+        }
+        guard.projects = projects;
+        Ok(result)
     }
 }
 
