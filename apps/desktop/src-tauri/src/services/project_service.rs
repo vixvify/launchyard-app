@@ -27,15 +27,10 @@ pub fn get_project(state: &AppState, project_id: &str) -> AppResult<Project> {
 
 pub fn add_project(state: &AppState, input: ProjectInput) -> AppResult<Project> {
     let project = normalize_project(input, None)?;
-    {
-        let mut guard = state
-            .inner
-            .lock()
-            .map_err(|_| AppError::Storage("State lock poisoned.".into()))?;
-        guard.projects.push(project.clone());
-    }
-    state.persist()?;
-    Ok(project)
+    state.edit_projects(|projects| {
+        projects.push(project.clone());
+        Ok(project)
+    })
 }
 
 pub fn update_project(
@@ -43,73 +38,61 @@ pub fn update_project(
     project_id: &str,
     input: ProjectInput,
 ) -> AppResult<Project> {
-    let existing = get_project(state, project_id)?;
-    let project = normalize_project(input, Some(&existing))?;
-    {
-        let mut guard = state
-            .inner
-            .lock()
-            .map_err(|_| AppError::Storage("State lock poisoned.".into()))?;
-        let index = guard
-            .projects
-            .iter()
-            .position(|candidate| candidate.id == project_id)
+    state.edit_projects(|projects| {
+        let current = projects
+            .iter_mut()
+            .find(|candidate| candidate.id == project_id)
             .ok_or_else(|| AppError::ProjectNotFound(project_id.into()))?;
-        guard.projects[index] = project.clone();
-    }
-    state.persist()?;
-    Ok(project)
+        let updated = normalize_project(input, Some(current))?;
+        *current = updated.clone();
+        Ok(updated)
+    })
+}
+
+pub fn validate_update(existing: &Project, input: &ProjectInput) -> AppResult<()> {
+    normalize_project(input.clone(), Some(existing)).map(|_| ())
 }
 
 pub fn remove_project(state: &AppState, project_id: &str) -> AppResult<()> {
-    let mut guard = state
-        .inner
-        .lock()
-        .map_err(|_| AppError::Storage("State lock poisoned.".into()))?;
-    let index = guard
-        .projects
-        .iter()
-        .position(|project| project.id == project_id)
-        .ok_or_else(|| AppError::ProjectNotFound(project_id.into()))?;
-    guard.projects.remove(index);
-    drop(guard);
-    state.persist()
+    state.edit_projects(|projects| {
+        let index = projects
+            .iter()
+            .position(|project| project.id == project_id)
+            .ok_or_else(|| AppError::ProjectNotFound(project_id.into()))?;
+        projects.remove(index);
+        Ok(())
+    })
 }
 
 pub fn reorder_projects(state: &AppState, input: ProjectReorderInput) -> AppResult<Vec<Project>> {
-    let mut guard = state
-        .inner
-        .lock()
-        .map_err(|_| AppError::Storage("State lock poisoned.".into()))?;
-    if input.project_ids.len() != guard.projects.len() {
-        return Err(AppError::Storage(
-            "Project reorder must include every project exactly once.".into(),
-        ));
-    }
-
-    let mut reordered = Vec::with_capacity(guard.projects.len());
-    for project_id in input.project_ids {
-        let project = guard
-            .projects
-            .iter()
-            .find(|project| project.id == project_id)
-            .cloned()
-            .ok_or_else(|| AppError::ProjectNotFound(project_id.clone()))?;
-        if reordered
-            .iter()
-            .any(|candidate: &Project| candidate.id == project.id)
-        {
+    state.edit_projects(|projects| {
+        if input.project_ids.len() != projects.len() {
             return Err(AppError::Storage(
-                "Project reorder contains a duplicate project.".into(),
+                "Project reorder must include every project exactly once.".into(),
             ));
         }
-        reordered.push(project);
-    }
 
-    guard.projects = reordered.clone();
-    drop(guard);
-    state.persist()?;
-    Ok(reordered)
+        let mut reordered = Vec::with_capacity(projects.len());
+        for project_id in input.project_ids {
+            let project = projects
+                .iter()
+                .find(|project| project.id == project_id)
+                .cloned()
+                .ok_or_else(|| AppError::ProjectNotFound(project_id.clone()))?;
+            if reordered
+                .iter()
+                .any(|candidate: &Project| candidate.id == project.id)
+            {
+                return Err(AppError::Storage(
+                    "Project reorder contains a duplicate project.".into(),
+                ));
+            }
+            reordered.push(project);
+        }
+
+        *projects = reordered.clone();
+        Ok(reordered)
+    })
 }
 
 fn normalize_project(input: ProjectInput, existing: Option<&Project>) -> AppResult<Project> {
@@ -136,6 +119,15 @@ fn normalize_project(input: ProjectInput, existing: Option<&Project>) -> AppResu
         .into_iter()
         .map(|service| normalize_service(service, existing_services))
         .collect::<AppResult<Vec<_>>>()?;
+    if services
+        .iter()
+        .map(|service| &service.id)
+        .collect::<std::collections::HashSet<_>>()
+        .len()
+        != services.len()
+    {
+        return Err(AppError::InvalidService);
+    }
     Ok(Project {
         id: existing
             .map(|project| project.id.clone())
@@ -149,7 +141,7 @@ fn normalize_project(input: ProjectInput, existing: Option<&Project>) -> AppResu
 fn normalize_service(input: ServiceInput, existing: Option<&Vec<Service>>) -> AppResult<Service> {
     let name = input.name.trim().to_string();
     let command = input.command.trim().to_string();
-    if name.is_empty() || command.is_empty() {
+    if name.is_empty() || command.is_empty() || input.port == Some(0) {
         return Err(AppError::InvalidService);
     }
     let id = input
@@ -242,5 +234,25 @@ mod tests {
         );
         assert!(matches!(result, Err(AppError::InvalidProjectPath(_))));
         let _ = fs::remove_file(state_file);
+    }
+
+    #[test]
+    fn failed_save_keeps_in_memory_configuration_unchanged() {
+        let test_dir = std::env::temp_dir().join(format!("devdeck-test-{}", Uuid::new_v4()));
+        let state_file = test_dir.join("projects.json");
+        let state = AppState::load(state_file.clone()).expect("load state");
+        fs::create_dir(&state_file).expect("block replacement with a directory");
+        let result = add_project(
+            &state,
+            ProjectInput {
+                name: "Not saved".into(),
+                path: test_dir.to_string_lossy().into_owned(),
+                services: None,
+            },
+        );
+        assert!(matches!(result, Err(AppError::Storage(_))));
+        assert!(get_projects(&state).expect("read projects").is_empty());
+        fs::remove_dir(state_file).expect("remove blocker");
+        fs::remove_dir(test_dir).expect("remove temp directory");
     }
 }

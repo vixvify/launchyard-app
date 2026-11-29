@@ -19,16 +19,6 @@ pub fn ensure_available(port: u16) -> AppResult<()> {
     Ok(())
 }
 
-pub fn wait_for_listening(port: u16, attempts: usize) -> AppResult<bool> {
-    for _ in 0..attempts {
-        if is_listening(port)? {
-            return Ok(true);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    }
-    Ok(false)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

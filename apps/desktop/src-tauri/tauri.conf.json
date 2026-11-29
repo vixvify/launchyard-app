@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "DevDeck",
+  "productName": "Launchyard",
   "version": "0.1.0",
   "identifier": "com.devdeck.desktop",
   "build": {
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "DevDeck",
+        "title": "Launchyard",
         "width": 1200,
         "height": 760,
         "minWidth": 900,

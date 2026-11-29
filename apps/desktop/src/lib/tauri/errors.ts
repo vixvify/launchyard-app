@@ -14,7 +14,7 @@ const errorByCode: Record<string, string> = {
   process_still_stopping: "service นี้กำลังหยุดอยู่ กรุณารอสักครู่แล้วลองใหม่",
   docker_not_available: "เชื่อมต่อ Docker Desktop ไม่ได้ กรุณาเปิด Docker Desktop และตรวจสอบว่า Docker Engine พร้อมใช้งาน",
   io_error: "ระบบไม่สามารถอ่านหรือเขียนไฟล์ที่ต้องใช้ได้",
-  storage_error: "ไม่สามารถบันทึกข้อมูล DevDeck ได้",
+  storage_error: "ไม่สามารถบันทึกข้อมูล Launchyard ได้",
   command_failed: "คำสั่งทำงานไม่สำเร็จ กรุณาตรวจสอบการตั้งค่าและเครื่องมือที่เกี่ยวข้อง"
 };
 
@@ -60,7 +60,7 @@ function translateMessage(message: string | undefined, fallback: string) {
   if (normalized.includes("could not resolve host") || normalized.includes("unable to access")) {
     return "เชื่อมต่อ remote ไม่ได้ กรุณาตรวจสอบอินเทอร์เน็ตหรือ URL ของ Git remote";
   }
-  if (normalized.includes("not recognized") || normalized.includes("command not found") || normalized.includes("no such file or directory")) {
+  if (normalized.includes("not recognized") || normalized.includes("command not found") || normalized.includes("executable not found") || normalized.includes("no such file or directory")) {
     return "ไม่พบคำสั่งที่ต้องใช้ กรุณาตรวจสอบว่าติดตั้งเครื่องมือนั้นและเพิ่มไว้ใน PATH แล้ว";
   }
   if (normalized.includes("permission denied")) {

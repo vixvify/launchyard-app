@@ -1,14 +1,14 @@
 [package]
-name = "devdeck"
+name = "launchyard"
 version = "0.1.0"
-description = "DevDeck local development project manager"
-authors = ["DevDeck"]
+description = "Launchyard local development project manager"
+authors = ["Launchyard"]
 edition = "2021"
 rust-version = "1.77.2"
 build = "build.rs"
 
 [lib]
-name = "devdeck_lib"
+name = "launchyard_lib"
 path = "src/lib.rs"
 
 [build-dependencies]
@@ -22,3 +22,6 @@ tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }

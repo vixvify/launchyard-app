@@ -1,6 +1,7 @@
-# DevDeck
+# Launchyard
 
-DevDeck is a local-first desktop project manager for running and monitoring development services.
+Launchyard is a local-first desktop project manager for running and monitoring development services.
+Home shows the registered projects, their running services, and service errors.
 
 ## Architecture
 
@@ -13,16 +14,19 @@ OS / Git / Docker / local processes
 ```
 
 The application has no local HTTP backend. Project configuration is persisted as JSON at
-`%APPDATA%/DevDeck/projects.json` on Windows. Runtime process state and the latest 500 log
+`%APPDATA%/com.devdeck.desktop/projects.json` on Windows. Launchyard keeps this location so projects
+registered before the rename are available on launch. Runtime process state and the latest 500 log
 entries per service are held in Tauri-managed memory.
 
 The Rust layer owns project persistence, process lifecycle, Windows process-tree cleanup, port
-checks, Docker Compose handling, and realtime log/status events. External tools such as Node.js,
+checks, Docker Compose handling, and status events. The Logs panel reads captured stdout/stderr
+for local processes and tails Docker Compose container output for the selected service. Build,
+Command, and Activity have their own views. External tools such as Node.js,
 Git, and Docker are used only when a registered service requires them.
 
-Project actions also include Git Pull. DevDeck loads the local branches, marks the current branch,
+Project actions also include Git Pull. Launchyard loads the local branches, marks the current branch,
 and runs `git pull --no-edit origin <branch>` through a Rust command. Each service has an optional
-Docker build command; when it is empty, DevDeck derives `docker compose build <service>` from the
+Docker build command; when it is empty, Launchyard derives `docker compose build <service>` from the
 service's Compose start command. Custom commands can also be used for Docker workflows such as
 `docker build`.
 
