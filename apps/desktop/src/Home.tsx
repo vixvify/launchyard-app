@@ -47,7 +47,7 @@ export function Home({ projects, runtime, loading, busy, onAdd, onSelect }: Home
                       <strong>{project.name}</strong>
                       <code title={project.path}>{project.path}</code>
                     </span>
-                    <span className="home-project-count">{active} / {project.services.length} running</span>
+                    <span className="home-project-count">{state ? active : "—"} / {project.services.length} running</span>
                     <Status state={state?.status} />
                     <span className="muted" aria-hidden="true">›</span>
                   </button>

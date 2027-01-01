@@ -2,14 +2,18 @@ use crate::error::{AppError, AppResult};
 use std::net::TcpListener;
 
 pub fn is_listening(port: u16) -> AppResult<bool> {
-    match TcpListener::bind(("127.0.0.1", port)) {
-        Ok(listener) => {
-            drop(listener);
-            Ok(false)
+    for host in ["127.0.0.1", "::1"] {
+        match TcpListener::bind((host, port)) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => return Ok(true),
+            Err(error)
+                if host == "::1"
+                    && (error.kind() == std::io::ErrorKind::AddrNotAvailable
+                        || matches!(error.raw_os_error(), Some(10047 | 97 | 47))) => {}
+            Err(error) => return Err(error.into()),
         }
-        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => Ok(true),
-        Err(error) => Err(AppError::Io(error.to_string())),
     }
+    Ok(false)
 }
 
 pub fn ensure_available(port: u16) -> AppResult<()> {
@@ -23,6 +27,18 @@ pub fn ensure_available(port: u16) -> AppResult<()> {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn detects_ipv6_localhost_before_start() {
+        let Ok(listener) = TcpListener::bind(("::1", 0)) else {
+            return;
+        };
+        let port = listener.local_addr().unwrap().port();
+        assert!(matches!(
+            ensure_available(port),
+            Err(AppError::PortInUse(_))
+        ));
+    }
 
     #[test]
     fn detects_a_bound_port() {

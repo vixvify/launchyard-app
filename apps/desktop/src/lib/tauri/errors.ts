@@ -66,6 +66,18 @@ function translateMessage(message: string | undefined, fallback: string) {
   if (normalized.includes("permission denied")) {
     return "ไม่มีสิทธิ์เข้าถึงไฟล์ โฟลเดอร์ หรือ process ที่กำลังจัดการ";
   }
+  if (normalized.includes("working directory does not exist")) {
+    return "ไม่พบโฟลเดอร์ที่ใช้รัน ตรวจสอบ Project folder และ Working directory ใน Edit project";
+  }
+  if (normalized.includes("process exited")) {
+    return "โปรแกรมปิดตัวลงก่อนกำหนด เปิด Logs เพื่อตรวจสอบสาเหตุ";
+  }
+  if (normalized.includes("timed out")) {
+    return "คำสั่งใช้เวลานานเกินกำหนด ตรวจสอบสถานะแล้วลองใหม่";
+  }
+  if (normalized.includes("unclosed quote")) {
+    return "ตรวจสอบเครื่องหมายคำพูดในคำสั่งให้ครบคู่";
+  }
   if (normalized.includes("invalid project path") || normalized.includes("project directory does not exist")) {
     return "ไม่พบโฟลเดอร์โปรเจกต์ กรุณาตรวจสอบ path อีกครั้ง";
   }

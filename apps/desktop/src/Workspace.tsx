@@ -7,7 +7,7 @@ import { getTauriErrorMessage } from "./lib/tauri/errors";
 
 export type Notice = { message: string; detail?: unknown };
 
-function describe(error: unknown) {
+export function describe(error: unknown) {
   if (typeof error === "string") return error;
   if (error && typeof error === "object" && "message" in error && typeof error.message === "string") return error.message;
   return undefined;
