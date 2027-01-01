@@ -340,6 +340,18 @@ mod tests {
 
     #[test]
     fn respects_compose_flags_and_service_scope() {
+        assert!(!targets_entire_project("docker compose up -d api"));
+        assert!(is_compose_up(
+            "docker compose --progress plain --env-file dev.env up -d api"
+        ));
+        assert!(is_compose_up("docker compose --ansi never up api"));
+        assert!(is_compose_up(
+            "docker compose --profile dev --project-directory . up api"
+        ));
+        assert_eq!(
+            service_names(&tokenize_command("--watch --wait -d api").unwrap()),
+            ["api"]
+        );
         assert!(is_compose_up(
             "docker compose -p up up --wait-timeout 30 db"
         ));

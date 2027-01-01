@@ -28,17 +28,14 @@ pub async fn update_project(
 ) -> AppResult<Project> {
     let state = (*state).clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let _operation = process_service::lock_operations(&state)?;
+        let lock = state.project_lock(&project_id)?;
+        let _operation = process_service::lock_operations(&lock)?;
         let existing = project_service::get_project(&state, &project_id)?;
-        let changed = project_configuration_changed(&existing, &input);
-        if changed {
-            project_service::validate_update(&existing, &input)?;
-            process_service::stop_project_services(&app, &state, &project_id, false)?;
-        }
+        project_service::validate_update(&existing, &input)?;
+        let affected = affected_services(&existing, &input);
+        process_service::stop_for_edit(&app, &state, &project_id, &affected)?;
         let saved = project_service::update_project(&state, &project_id, input)?;
-        if changed {
-            process_service::clear_project_runtime(&state, &project_id);
-        }
+        process_service::clear_service_runtime(&state, &project_id, &affected);
         Ok(saved)
     })
     .await
@@ -56,10 +53,17 @@ pub async fn remove_project(
 ) -> AppResult<()> {
     let state = (*state).clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let _operation = process_service::lock_operations(&state)?;
-        process_service::stop_project_services(&app, &state, &project_id, false)?;
+        let lock = state.project_lock(&project_id)?;
+        let _operation = process_service::lock_operations(&lock)?;
+        let project = project_service::get_project(&state, &project_id)?;
+        let affected: Vec<_> = project
+            .services
+            .iter()
+            .map(|service| service.id.as_str())
+            .collect();
+        process_service::stop_for_edit(&app, &state, &project_id, &affected)?;
         project_service::remove_project(&state, &project_id)?;
-        process_service::clear_project_runtime(&state, &project_id);
+        process_service::clear_service_runtime(&state, &project_id, &affected);
         Ok(())
     })
     .await
@@ -77,32 +81,46 @@ pub fn reorder_projects(
     project_service::reorder_projects(&state, input)
 }
 
-fn project_configuration_changed(project: &Project, input: &ProjectInput) -> bool {
-    if project.path != input.path.trim() {
-        return true;
-    }
-
+fn affected_services<'a>(project: &'a Project, input: &ProjectInput) -> Vec<&'a str> {
     let services = input.services.as_deref().unwrap_or_default();
-    project.services.len() != services.len()
-        || project
-            .services
-            .iter()
-            .zip(services.iter())
-            .any(|(current, next)| {
-                next.id.as_deref() != Some(current.id.as_str())
-                    || current.command != next.command.trim()
-                    || current.build_command.as_deref()
-                        != next
-                            .build_command
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|value| !value.is_empty())
-                    || current.cwd.as_deref()
-                        != next
-                            .cwd
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|value| !value.is_empty())
-                    || current.port != next.port
-            })
+    project
+        .services
+        .iter()
+        .filter(|current| {
+            if project.path != input.path.trim() {
+                return true;
+            }
+            let Some(next) = services
+                .iter()
+                .find(|next| next.id.as_deref() == Some(&current.id))
+            else {
+                return true;
+            };
+            current.command != next.command.trim()
+                || current.cwd.as_deref()
+                    != next
+                        .cwd
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                || current.port != next.port
+        })
+        .map(|service| service.id.as_str())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_change_does_not_require_stopping_running_services() {
+        let existing: Project = serde_json::from_str(r#"{"id":"p","name":"Demo","path":"dir","services":[{"id":"a","name":"API","command":"node api"}]}"#).unwrap();
+        let mut input: ProjectInput =
+            serde_json::from_value(serde_json::to_value(&existing).unwrap()).unwrap();
+        input.services.as_mut().unwrap()[0].build_command = Some("docker build .".into());
+        assert!(affected_services(&existing, &input).is_empty());
+        input.services.as_mut().unwrap()[0].command = "node new-api".into();
+        assert_eq!(affected_services(&existing, &input), ["a"]);
+    }
 }

@@ -26,7 +26,7 @@ pub struct AppStateData {
 #[derive(Clone)]
 pub struct AppState {
     pub inner: Arc<Mutex<AppStateData>>,
-    pub operations: Arc<Mutex<()>>,
+    operations: Arc<Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
 }
 
 impl AppState {
@@ -43,7 +43,7 @@ impl AppState {
         }
 
         Ok(Self {
-            operations: Arc::new(Mutex::new(())),
+            operations: Arc::default(),
             inner: Arc::new(Mutex::new(AppStateData {
                 project_file,
                 projects,
@@ -54,6 +54,20 @@ impl AppState {
                 detected_ports: HashMap::new(),
             })),
         })
+    }
+
+    pub fn project_lock(&self, id: &str) -> AppResult<Arc<Mutex<()>>> {
+        let mut locks = self
+            .operations
+            .lock()
+            .map_err(|_| AppError::Storage("Operation lock poisoned.".into()))?;
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(id).and_then(std::sync::Weak::upgrade) {
+            return Ok(lock);
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(id.into(), Arc::downgrade(&lock));
+        Ok(lock)
     }
 
     pub fn edit_projects<T>(
