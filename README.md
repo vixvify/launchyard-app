@@ -24,6 +24,20 @@ for local processes and tails Docker Compose container output for the selected s
 Command, and Activity have their own views. External tools such as Node.js,
 Git, and Docker are used only when a registered service requires them.
 
+## Running services
+
+- Start commands run as executables with arguments. On Windows, quoted paths,
+  `& "$env:USERPROFILE\tools\server.exe" --watch` and `"%USERPROFILE%\tools\server.exe"`
+  are supported. Only the executable prefix is expanded. Use the Command tab for shell pipelines.
+- For `docker start db cache` or `docker container start db cache`, the containers must already
+  exist. Launchyard checks Docker after the CLI exits. **Partial** means some are still running:
+  Stop targets the running members, Restart retries the group. Named-container Stop does not
+  remove containers. Docker Desktop or another Docker Engine must be reachable.
+- `docker compose up api` targets that service. Explicit Stop on a whole-stack
+  `docker compose up` uses `docker compose down`; Restart stops and starts the stack.
+- Start all and Stop all report failures per service. Expand the error for technical details.
+  For a process that exits unexpectedly, select Logs to see its actual stdout/stderr.
+
 Project actions also include Git Pull. Launchyard loads the local branches, marks the current branch,
 and runs `git pull --no-edit origin <branch>` through a Rust command. Each service has an optional
 Docker build command; when it is empty, Launchyard derives `docker compose build <service>` from the
@@ -45,10 +59,15 @@ localhost API port, or second terminal is required.
 ```text
 npm run typecheck
 npm run lint
+npm test
 npm run build
+cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
 cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml
 cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --all-features -- -D warnings
 ```
+
+Use Node 22.13+ or Node 24 for the TypeScript tests. The process lifecycle test also requires
+working Node and npm executables on PATH.
 
 ## Production
 

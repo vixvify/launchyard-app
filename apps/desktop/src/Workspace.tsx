@@ -5,10 +5,13 @@ import { getGitBranches, pullProject } from "./lib/tauri/git";
 import { getServiceLogs, runProjectCommand } from "./lib/tauri/processes";
 import { getTauriErrorMessage } from "./lib/tauri/errors";
 
-export type Notice = { message: string; detail?: unknown };
+export type Notice = { title?: string; message: string; detail?: unknown };
 
-export function describe(error: unknown) {
+export function describe(error: unknown): string | undefined {
   if (typeof error === "string") return error;
+  if (error && typeof error === "object" && "failures" in error && Array.isArray(error.failures)) {
+    return error.failures.map(({ service, error }) => `${service}: ${describe(error) ?? "—"}`).join("\n");
+  }
   if (error && typeof error === "object" && "message" in error && typeof error.message === "string") return error.message;
   return undefined;
 }
@@ -16,20 +19,21 @@ export function describe(error: unknown) {
 export function ErrorNotice({ notice, onDismiss }: { notice: Notice; onDismiss?: () => void }) {
   const detail = describe(notice.detail);
   return <div className="notice" role="alert">
-    <div><p>{notice.message}</p>{detail && detail !== notice.message && <details><summary>รายละเอียด</summary><pre>{detail}</pre></details>}</div>
+    <div>{notice.title && <strong>{notice.title}</strong>}<p>{notice.message}</p>{detail && detail !== notice.message && <details><summary>รายละเอียดจากระบบ</summary><pre>{detail}</pre></details>}</div>
     {onDismiss && <button aria-label="ปิดข้อความ" onClick={onDismiss}>×</button>}
   </div>;
 }
 
 export function Status({ state, dotOnly }: { state?: ServiceStatus; dotOnly?: boolean }) {
-  const label = { running: "Running", starting: "Starting", stopped: "Stopped", stopping: "Stopping", error: "Error" }[state ?? "stopped"];
+  const label = { running: "Running", partial: "Partial", starting: "Starting", stopped: "Stopped", stopping: "Stopping", error: "Error" }[state ?? "stopped"];
   return <span className="status" data-state={state} title={state ? label : "Checking"}><i aria-hidden="true" />{dotOnly ? <span className="sr-only">{state ? label : "Checking"}</span> : state ? label : "Checking"}</span>;
 }
 
-export function ProcessOutput({ projectId, service, docker }: { projectId: string; service: Service; docker: boolean }) {
+export function ProcessOutput({ projectId, service, docker, runtimeError }: { projectId: string; service: Service; docker: boolean; runtimeError?: string }) {
   const [entries, setEntries] = useState<ServiceLogEntry[]>();
   const [notice, setNotice] = useState<Notice>();
   const [follow, setFollow] = useState(true);
+  const [dismissed, setDismissed] = useState<string>();
   const viewer = useRef<HTMLDivElement>(null);
   const stream = entries?.map((entry) => entry.message).join("") ?? "";
 
@@ -43,16 +47,17 @@ export function ProcessOutput({ projectId, service, docker }: { projectId: strin
         if (cancelled) return;
         setEntries(response);
         setNotice(undefined);
+        setDismissed(undefined);
       } catch (error) {
         delay = 5000;
-        if (!cancelled) setNotice({ message: getTauriErrorMessage(error, "อ่าน logs ไม่สำเร็จ"), detail: error });
+        if (!cancelled) setNotice({ title: `${service.name} · อ่าน Logs ไม่สำเร็จ`, message: getTauriErrorMessage(error, "เปิดรายละเอียดเพื่อดูสาเหตุ"), detail: error });
       } finally {
         if (!cancelled) timer = window.setTimeout(() => void read(), delay);
       }
     }
     void read();
     return () => { cancelled = true; window.clearTimeout(timer); };
-  }, [projectId, service.id, docker]);
+  }, [projectId, service.id, service.name, docker]);
 
   useEffect(() => {
     if (follow && viewer.current) viewer.current.scrollTop = viewer.current.scrollHeight;
@@ -60,11 +65,12 @@ export function ProcessOutput({ projectId, service, docker }: { projectId: strin
 
   return <>
     <div className="output-bar"><strong>{service.name}</strong><code>{service.command}</code><label><input type="checkbox" checked={follow} onChange={(event) => setFollow(event.target.checked)} /> Follow</label></div>
-    {notice && <ErrorNotice notice={notice} onDismiss={() => setNotice(undefined)} />}
+    {notice && notice.message !== dismissed && notice.message !== getTauriErrorMessage(runtimeError, "") &&
+      <ErrorNotice notice={notice} onDismiss={() => setDismissed(notice.message)} />}
     <div className="console" ref={viewer} tabIndex={0} aria-label={`Process output for ${service.name}`}>
       {entries?.length ? <pre>{entries.map((entry, index) =>
         <span key={index} className={entry.stream === "stderr" ? "stderr" : undefined}>{entry.message}</span>
-      )}</pre> : <p className="muted">{entries ? "ยังไม่มี output" : notice ? "" : "กำลังอ่าน output…"}</p>}
+      )}</pre> : <p className="muted">{notice ? "อ่าน Logs ไม่ได้" : entries ? "ยังไม่มี output" : "กำลังอ่าน output…"}</p>}
     </div>
   </>;
 }

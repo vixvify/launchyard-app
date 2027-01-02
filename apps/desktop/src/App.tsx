@@ -82,7 +82,8 @@ export function App() {
     } catch (error) {
       setHistory((current) => current.map((entry) => entry.id === id ? { ...entry, result: "failed" } : entry));
       if (!report) throw error;
-      setNotice({ message: name + " · " + getTauriErrorMessage(error, "ทำรายการไม่สำเร็จ"), detail: error });
+      const fallback = label.startsWith("Build ") ? "ดูข้อความจากคำสั่งใน Build output" : "ยังระบุสาเหตุไม่ได้ เปิดรายละเอียดเพื่อดูข้อความจากระบบ";
+      setNotice({ title: `${name} · ${label} ไม่สำเร็จ`, message: getTauriErrorMessage(error, fallback), detail: error });
     } finally {
       if (projectId && label !== "Remove project") void refreshProject(projectId, true);
       active.current.delete(projectId);
@@ -187,13 +188,16 @@ export function App() {
               {project.services.map((item) => {
                 const status = projectRuntime?.services[item.id];
                 const running = status?.status === "running";
+                const canStop = running || status?.status === "partial" || !!status?.pid;
                 const changing = status?.status === "starting" || status?.status === "stopping";
+                const action = canStop ? "stop" : "start";
+                const control = status?.status === "starting" ? "Starting…" : status?.status === "stopping" ? "Stopping…" : actionLabels[action];
                 const port = item.port ?? status?.detectedPort;
                 return <tr key={item.id} data-selected={tab === "logs" && service?.id === item.id}>
                   <td><button className="service-name" onClick={() => { setServiceId(item.id); setTab("logs"); }}>{item.name}</button><code className="service-command" title={item.command}>{item.command}</code></td>
-                  <td><Status state={status?.status} />{status?.error && <details className="service-error"><summary>รายละเอียด</summary><p>{status.error}</p></details>}</td>
+                  <td><Status state={status?.status} />{status?.error && <details className="service-error"><summary>{getTauriErrorMessage(status.error, "ดูรายละเอียด")}</summary><p>{status.error}</p></details>}</td>
                   <td>{port ? <button className="address" disabled={!running || (!!item.port && status?.portStatus !== "listening")} onClick={() => void openServiceUrl(port).catch((error: unknown) => setNotice({ message: "เปิดเบราว์เซอร์ไม่สำเร็จ", detail: error }))}>localhost:{port} ↗</button> : <span className="muted">—</span>}</td>
-                  <td><div className="actions"><button disabled={!!busy || changing} onClick={() => runService(item, running || status?.pid ? "stop" : "start")}>{running || status?.pid ? "Stop" : "Start"}</button><button disabled={!!busy || changing || !running} onClick={() => runService(item, "restart")}>Restart</button><button disabled={!!busy || changingProjects || loading} onClick={() => runService(item, "build")}>Build</button><button aria-pressed={tab === "logs" && service?.id === item.id} onClick={() => { setServiceId(item.id); setTab("logs"); }}>Logs</button></div></td>
+                  <td><div className="actions"><button disabled={!!busy || changing} onClick={() => runService(item, action)}>{control}</button><button disabled={!!busy || changing || !canStop} onClick={() => runService(item, "restart")}>Restart</button><button disabled={!!busy || changingProjects || loading} onClick={() => runService(item, "build")}>Build</button><button aria-pressed={tab === "logs" && service?.id === item.id} onClick={() => { setServiceId(item.id); setTab("logs"); }}>Logs</button></div></td>
                 </tr>;
               })}
             </tbody></table></div> : <div className="empty">ยังไม่มี service <button onClick={() => setEditor(project)} disabled={!!busy || changingProjects || loading}>เพิ่ม service</button></div>}
@@ -208,6 +212,7 @@ export function App() {
               key={`${project.id}:${service.id}:${projectRuntime?.services[service.id]?.pid ?? "idle"}:${service.command}`}
               projectId={project.id}
               service={service}
+              runtimeError={projectRuntime?.services[service.id]?.error}
               docker={projectRuntime?.services[service.id]?.mode === "docker"}
             /> : <div className="empty">เพิ่ม service เพื่อดู output</div>)}
             {projects.map((item) => (

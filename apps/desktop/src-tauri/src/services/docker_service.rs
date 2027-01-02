@@ -5,6 +5,37 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::time::Duration;
 
+// Only detached starts of explicit container names/IDs are managed here.
+// Attached/interactive commands retain their own child-process lifecycle.
+fn containers(tokens: &[String]) -> Option<&[String]> {
+    let (program, mut args) = tokens.split_first()?;
+    if !program.eq_ignore_ascii_case("docker") && !program.eq_ignore_ascii_case("docker.exe") {
+        return None;
+    }
+    if args.first()?.eq_ignore_ascii_case("container") {
+        args = &args[1..];
+    }
+    if !args.first()?.eq_ignore_ascii_case("start") {
+        return None;
+    }
+    let mut names = &args[1..];
+    if names.first().is_some_and(|s| s == "--") {
+        names = &names[1..];
+    }
+    (!names.is_empty()
+        && names.iter().all(|s| {
+            s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+        }))
+    .then_some(names)
+}
+
+pub fn is_managed(command: &str) -> bool {
+    tokenize_command(command)
+        .is_ok_and(|tokens| containers(&tokens).is_some() || compose_indices(&tokens).is_some())
+}
+
 pub fn is_compose_up(command: &str) -> bool {
     let Ok(tokens) = tokenize_command(command) else {
         return false;
@@ -18,17 +49,74 @@ pub fn targets_entire_project(command: &str) -> bool {
     })
 }
 
-pub fn is_running(command: &str, cwd: &Path) -> AppResult<bool> {
-    Ok(!running_services(command, cwd)?.is_empty())
+#[derive(Debug, PartialEq, Eq)]
+pub enum DockerState {
+    Stopped,
+    Partial,
+    Running,
 }
 
-pub fn requested_services_running(command: &str, cwd: &Path) -> AppResult<bool> {
+pub fn status(command: &str, cwd: &Path) -> AppResult<DockerState> {
     let tokens = tokenize_command(command)?;
+    if let Some(names) = containers(&tokens) {
+        let active = active_containers(command, cwd, names)?;
+        return Ok(group_state(active.len(), names.len()));
+    }
     let (_, up) =
         compose_indices(&tokens).ok_or_else(|| AppError::InvalidCommand(command.into()))?;
     let requested = service_names(&tokens[up + 1..]);
     let running = running_services(command, cwd)?;
-    Ok(!running.is_empty() && requested.iter().all(|name| running.contains(name)))
+    let active = if requested.is_empty() {
+        running.len()
+    } else {
+        requested
+            .iter()
+            .filter(|name| running.contains(name))
+            .count()
+    };
+    Ok(group_state(active, requested.len()))
+}
+
+fn group_state(active: usize, requested: usize) -> DockerState {
+    match active {
+        0 => DockerState::Stopped,
+        n if n < requested => DockerState::Partial,
+        _ => DockerState::Running,
+    }
+}
+
+fn active_containers(command: &str, cwd: &Path, names: &[String]) -> AppResult<Vec<String>> {
+    let mut args = vec![
+        "inspect",
+        "--type",
+        "container",
+        "--format",
+        "{{if .State.Running}}{{.Id}}{{end}}",
+    ];
+    args.extend(names.iter().map(String::as_str));
+    let output = run_docker(command, cwd, &args, 8)?;
+    let ids: Vec<_> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    // Docker may return both live IDs and a missing-name error. Keep Stop
+    // available for the surviving members, targeting only their inspected IDs.
+    if !output.status.success() && ids.is_empty() {
+        return Err(command_error(command, &output));
+    }
+    Ok(ids)
+}
+
+fn run_docker(command: &str, cwd: &Path, args: &[&str], timeout: u64) -> AppResult<Output> {
+    let mut process = Command::new(if cfg!(windows) {
+        "docker.exe"
+    } else {
+        "docker"
+    });
+    process.args(args).current_dir(cwd);
+    capture(command, &mut process, timeout)
 }
 
 fn running_services(command: &str, cwd: &Path) -> AppResult<Vec<String>> {
@@ -44,17 +132,36 @@ fn running_services(command: &str, cwd: &Path) -> AppResult<Vec<String>> {
         .collect())
 }
 
-pub fn logs(command: &str, cwd: &Path) -> AppResult<Output> {
+pub fn logs(command: &str, cwd: &Path) -> AppResult<Vec<Output>> {
+    let tokens = tokenize_command(command)?;
+    if let Some(names) = containers(&tokens) {
+        let mut outputs = Vec::new();
+        for name in names {
+            let output = run_docker(command, cwd, &["logs", "--tail", "200", name], 8)?;
+            if !output.status.success() && output.stdout.is_empty() {
+                return Err(command_error(command, &output));
+            }
+            outputs.push(output);
+        }
+        return Ok(outputs);
+    }
     let output = run_compose(command, cwd, ComposeAction::Logs)?;
     if output.status.success() {
-        Ok(output)
+        Ok(vec![output])
     } else {
         Err(command_error(command, &output))
     }
 }
 
 pub fn start(command: &str, cwd: &Path) -> AppResult<()> {
-    let output = run_compose(command, cwd, ComposeAction::Start)?;
+    let tokens = tokenize_command(command)?;
+    let output = if let Some(names) = containers(&tokens) {
+        let mut args = vec!["start"];
+        args.extend(names.iter().map(String::as_str));
+        run_docker(command, cwd, &args, 120)?
+    } else {
+        run_compose(command, cwd, ComposeAction::Start)?
+    };
     if output.status.success() {
         Ok(())
     } else {
@@ -67,6 +174,25 @@ pub fn build(command: &str, cwd: &Path) -> AppResult<Output> {
 }
 
 pub fn stop(command: &str, cwd: &Path, down: bool) -> AppResult<()> {
+    if let Some(names) = containers(&tokenize_command(command)?) {
+        let ids = active_containers(command, cwd, names)?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut args = vec!["stop"];
+        args.extend(ids.iter().map(String::as_str));
+        let output = run_docker(command, cwd, &args, 120)?;
+        if !output.status.success() {
+            return Err(command_error(command, &output));
+        }
+        if !active_containers(command, cwd, &ids)?.is_empty() {
+            return Err(AppError::CommandFailed {
+                command: command.into(),
+                message: "A requested container is still running.".into(),
+            });
+        }
+        return Ok(());
+    }
     let action = if down {
         ComposeAction::Down
     } else {
@@ -78,7 +204,7 @@ pub fn stop(command: &str, cwd: &Path, down: bool) -> AppResult<()> {
     }
 
     for _ in 0..10 {
-        if !is_running(command, cwd)? {
+        if status(command, cwd)? == DockerState::Stopped {
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
@@ -90,7 +216,7 @@ pub fn stop(command: &str, cwd: &Path, down: bool) -> AppResult<()> {
     }
 
     for _ in 0..10 {
-        if !is_running(command, cwd)? {
+        if status(command, cwd)? == DockerState::Stopped {
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
@@ -162,9 +288,13 @@ fn run_compose(command: &str, cwd: &Path, action: ComposeAction) -> AppResult<Ou
         ComposeAction::Build => 30 * 60,
         _ => 120,
     };
-    process_tree::capture(&mut process, Duration::from_secs(timeout)).map_err(|error| {
+    capture(command, &mut process, timeout)
+}
+
+fn capture(command: &str, process: &mut Command, timeout: u64) -> AppResult<Output> {
+    process_tree::capture(process, Duration::from_secs(timeout)).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
-            AppError::DockerNotAvailable(error.to_string())
+            AppError::MissingExecutable(process.get_program().to_string_lossy().into_owned())
         } else {
             AppError::CommandFailed {
                 command: command.into(),
@@ -310,6 +440,35 @@ enum ComposeAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn container_groups_distinguish_some_from_all_running() {
+        assert_eq!(group_state(0, 2), DockerState::Stopped);
+        assert_eq!(group_state(1, 2), DockerState::Partial);
+        assert_eq!(group_state(2, 2), DockerState::Running);
+        assert_eq!(group_state(1, 0), DockerState::Running);
+        assert_eq!(group_state(0, 0), DockerState::Stopped);
+    }
+
+    #[test]
+    fn named_containers_are_managed_but_never_target_a_whole_project() {
+        for command in [
+            "docker start db cache",
+            "docker.exe container start web-1",
+            "docker start -- api_2",
+        ] {
+            assert!(is_managed(command));
+            assert!(!targets_entire_project(command));
+        }
+        for command in [
+            "docker start",
+            "docker start -ai db",
+            "docker run web",
+            "docker start db && echo foo",
+        ] {
+            assert!(!is_managed(command));
+        }
+    }
 
     #[test]
     fn recognizes_compose_up_with_or_without_detached_mode() {

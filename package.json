@@ -12,6 +12,7 @@
     "build": "npm run build --workspace @devdeck/shared && npm run build --workspace @devdeck/desktop",
     "typecheck": "npm run build --workspace @devdeck/shared && npm run typecheck --workspace @devdeck/shared && npm run typecheck --workspace @devdeck/desktop",
     "lint": "eslint . --max-warnings=0",
+    "test": "node --experimental-strip-types --test apps/desktop/tests/errors.test.mjs",
     "check": "npm run typecheck && npm run lint && npm run build",
     "tauri:dev": "npm run tauri:dev --workspace @devdeck/desktop",
     "tauri:build": "npm run tauri:build --workspace @devdeck/desktop"
