@@ -90,6 +90,7 @@ pub enum ServiceStatus {
     Stopped,
     Starting,
     Running,
+    Partial,
     Stopping,
     Error,
 }

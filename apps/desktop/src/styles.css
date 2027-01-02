@@ -120,7 +120,7 @@ td:last-child { min-width: 205px; }
 .status i { width: 7px; height: 7px; flex: none; border-radius: 50%; background: #777a76; }
 .status[data-state="running"] i { background: #9bd59c; }
 .status[data-state="error"] i { background: #f39183; }
-.status[data-state="starting"] i, .status[data-state="stopping"] i { background: #ffcb77; }
+.status[data-state="partial"] i, .status[data-state="starting"] i, .status[data-state="stopping"] i { background: #ffcb77; }
 .service-error { color: #eda99d; font-size: 11px; max-width: 200px; overflow-wrap: anywhere; }
 .service-error p { margin-top: 4px; }
 .output { overflow: hidden; }
@@ -169,6 +169,8 @@ td:last-child { min-width: 205px; }
 .home-project-count { color: var(--muted); font: 11px var(--font-mono); }
 .notice { display: flex; align-items: start; justify-content: space-between; gap: 12px; margin: 12px 22px; padding: 9px 12px; border: 1px solid #7b514c; border-radius: 4px; background: #30201f; color: #ffd3ca; }
 .notice > div { min-width: 0; }
+.notice p { white-space: pre-line; overflow-wrap: anywhere; line-height: 1.65; }
+.notice strong { display: block; margin-bottom: 4px; overflow-wrap: anywhere; }
 .notice pre { max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .notice details { margin-top: 4px; font-size: 12px; }
 summary { cursor: pointer; }

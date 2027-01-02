@@ -4,7 +4,7 @@ import { subscribeToServiceStatus } from "./lib/tauri/events";
 import { getProjectRuntime } from "./lib/tauri/processes";
 import type { Notice } from "./Workspace";
 
-const priority: ServiceStatus[] = ["error", "stopping", "starting", "running"];
+const priority: ServiceStatus[] = ["error", "partial", "stopping", "starting", "running"];
 
 function mergeService(current: ProjectRuntimeState | undefined, projectId: string, update: ServiceRuntimeState): ProjectRuntimeState {
   const services = { ...current?.services, [update.serviceId]: update };

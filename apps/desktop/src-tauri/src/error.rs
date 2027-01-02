@@ -3,6 +3,12 @@ use thiserror::Error;
 
 pub type AppResult<T> = Result<T, AppError>;
 
+#[derive(Debug, Serialize)]
+pub struct ServiceFailure {
+    pub service: String,
+    pub error: AppError,
+}
+
 #[derive(Debug, Error)]
 pub enum AppError {
     #[error("Project not found: {0}")]
@@ -19,8 +25,12 @@ pub enum AppError {
     PortInUse(u16),
     #[error("Process is still stopping.")]
     ProcessStillStopping,
-    #[error("Docker Compose is not available: {0}")]
+    #[error("Docker is not available: {0}")]
     DockerNotAvailable(String),
+    #[error("Executable not found on PATH: {0}")]
+    MissingExecutable(String),
+    #[error("Some service actions failed.")]
+    ServiceFailures(Vec<ServiceFailure>),
     #[error("Command failed: {command}. {message}")]
     CommandFailed { command: String, message: String },
     #[error("Invalid command: {0}")]
@@ -29,6 +39,16 @@ pub enum AppError {
     Io(String),
     #[error("Storage error: {0}")]
     Storage(String),
+}
+
+impl AppError {
+    // Don't classify arbitrary command arguments as if they were diagnostic text.
+    pub fn reason(&self) -> String {
+        match self {
+            Self::CommandFailed { message, .. } => message.clone(),
+            _ => self.to_string(),
+        }
+    }
 }
 
 impl Serialize for AppError {
@@ -40,6 +60,8 @@ impl Serialize for AppError {
         struct ErrorPayload<'a> {
             code: &'a str,
             message: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            failures: Option<&'a [ServiceFailure]>,
         }
 
         let code = match self {
@@ -51,6 +73,8 @@ impl Serialize for AppError {
             Self::PortInUse(_) => "port_in_use",
             Self::ProcessStillStopping => "process_still_stopping",
             Self::DockerNotAvailable(_) => "docker_not_available",
+            Self::MissingExecutable(_) => "missing_executable",
+            Self::ServiceFailures(_) => "service_failures",
             Self::CommandFailed { .. } => "command_failed",
             Self::Io(_) => "io_error",
             Self::Storage(_) => "storage_error",
@@ -58,7 +82,11 @@ impl Serialize for AppError {
 
         ErrorPayload {
             code,
-            message: self.to_string(),
+            message: self.reason(),
+            failures: match self {
+                Self::ServiceFailures(items) => Some(items),
+                _ => None,
+            },
         }
         .serialize(serializer)
     }
@@ -73,5 +101,31 @@ impl From<std::io::Error> for AppError {
 impl From<serde_json::Error> for AppError {
     fn from(value: serde_json::Error) -> Self {
         Self::Storage(value.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_errors_keep_service_context_without_echoing_arguments() {
+        let error = AppError::ServiceFailures(vec![
+            ServiceFailure {
+                service: "Web".into(),
+                error: AppError::PortInUse(3000),
+            },
+            ServiceFailure {
+                service: "API".into(),
+                error: AppError::CommandFailed {
+                    command: "run --private-argument".into(),
+                    message: "Process exited (exit code: 2).".into(),
+                },
+            },
+        ]);
+        let payload = serde_json::to_value(error).unwrap();
+        assert_eq!(payload["failures"][0]["error"]["code"], "port_in_use");
+        assert_eq!(payload["failures"][1]["service"], "API");
+        assert!(!payload.to_string().contains("private-argument"));
     }
 }

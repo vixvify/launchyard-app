@@ -29,7 +29,7 @@ export interface ProjectInput {
   services?: ServiceInput[];
 }
 
-export type ServiceStatus = "stopped" | "starting" | "running" | "stopping" | "error";
+export type ServiceStatus = "stopped" | "starting" | "running" | "partial" | "stopping" | "error";
 export type RuntimeMode = "process" | "docker";
 export type PortStatus = "unknown" | "checking" | "listening" | "available" | "occupied";
 

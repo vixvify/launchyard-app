@@ -16,7 +16,7 @@ export function Home({ projects, runtime, loading, busy, onAdd, onSelect }: Home
     runtimeByProject.get(project.id)?.services[service.id],
   ));
   const running = services.filter((service) => service?.status === "running").length;
-  const errors = services.filter((service) => service?.status === "error").length;
+  const errors = services.filter((service) => service?.status === "error" || service?.status === "partial").length;
   const checking = services.some((service) => !service);
 
   return (

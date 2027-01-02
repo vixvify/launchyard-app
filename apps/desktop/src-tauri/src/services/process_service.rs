@@ -1,8 +1,9 @@
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, ServiceFailure};
 use crate::models::{
     BuildResult, LogStream, PortStatus, ProjectCommandResult, ProjectRuntimeState, RuntimeMode,
     Service, ServiceLogEntry, ServiceRuntimeState, ServiceStatus, ServiceStatusEvent,
 };
+use crate::services::docker_service::DockerState;
 use crate::services::{docker_service, port_service, process_tree, project_service};
 use crate::state::{key, AppState, ManagedProcess};
 use std::io::Read;
@@ -45,15 +46,19 @@ pub fn get_project_runtime(state: &AppState, project_id: &str) -> AppResult<Proj
             runtime.status,
             ServiceStatus::Starting | ServiceStatus::Stopping
         );
-        if docker_service::is_compose_up(&service.command) && !is_transition {
+        if docker_service::is_managed(&service.command) && !is_transition {
             match resolve_working_directory(&project.path, service.cwd.as_deref())
-                .and_then(|cwd| docker_service::is_running(&service.command, &cwd))
+                .and_then(|cwd| docker_service::status(&service.command, &cwd))
             {
-                Ok(true) => {
+                Ok(active @ (DockerState::Running | DockerState::Partial)) => {
                     runtime = runtime_state(service, ServiceStatus::Running, RuntimeMode::Docker);
+                    if active == DockerState::Partial {
+                        runtime.status = ServiceStatus::Partial;
+                        runtime.error = Some("Only some requested containers are running.".into());
+                    }
                     runtime.port_status = port_status(service.port).unwrap_or(None);
                 }
-                Ok(false) => {
+                Ok(DockerState::Stopped) => {
                     if runtime.status != ServiceStatus::Error {
                         runtime =
                             runtime_state(service, ServiceStatus::Stopped, RuntimeMode::Docker);
@@ -61,7 +66,7 @@ pub fn get_project_runtime(state: &AppState, project_id: &str) -> AppResult<Proj
                 }
                 Err(error) => {
                     runtime = runtime_state(service, ServiceStatus::Error, RuntimeMode::Docker);
-                    runtime.error = Some(error.to_string());
+                    runtime.error = Some(error.reason());
                 }
             }
         } else if runtime.status == ServiceStatus::Running {
@@ -78,6 +83,8 @@ pub fn get_project_runtime(state: &AppState, project_id: &str) -> AppResult<Proj
         .any(|value| matches!(value, ServiceStatus::Error))
     {
         ServiceStatus::Error
+    } else if statuses.contains(&&ServiceStatus::Partial) {
+        ServiceStatus::Partial
     } else if statuses
         .iter()
         .any(|value| matches!(value, ServiceStatus::Stopping))
@@ -114,25 +121,30 @@ pub fn get_logs(
         .iter()
         .find(|service| service.id == service_id)
         .ok_or_else(|| AppError::ServiceNotFound(service_id.into()))?;
-    if docker_service::is_compose_up(&service.command) {
+    if docker_service::is_managed(&service.command) {
         let cwd = resolve_working_directory(&project.path, service.cwd.as_deref())?;
-        let output = docker_service::logs(&service.command, &cwd)?;
-        return Ok([
-            (LogStream::Stdout, output.stdout),
-            (LogStream::Stderr, output.stderr),
-        ]
-        .into_iter()
-        .filter(|(_, bytes)| !bytes.is_empty())
-        .map(|(stream, bytes)| {
-            const MAX_BYTES: usize = 128 * 1024;
-            ServiceLogEntry {
-                timestamp: chrono_like_timestamp(),
-                stream,
-                message: String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(MAX_BYTES)..])
+        let outputs = docker_service::logs(&service.command, &cwd)?;
+        return Ok(outputs
+            .into_iter()
+            .flat_map(|output| {
+                [
+                    (LogStream::Stdout, output.stdout),
+                    (LogStream::Stderr, output.stderr),
+                ]
+            })
+            .filter(|(_, bytes)| !bytes.is_empty())
+            .map(|(stream, bytes)| {
+                const MAX_BYTES: usize = 128 * 1024;
+                ServiceLogEntry {
+                    timestamp: chrono_like_timestamp(),
+                    stream,
+                    message: String::from_utf8_lossy(
+                        &bytes[bytes.len().saturating_sub(MAX_BYTES)..],
+                    )
                     .into_owned(),
-            }
-        })
-        .collect());
+                }
+            })
+            .collect());
     }
     let guard = state
         .inner
@@ -178,10 +190,13 @@ pub fn start_project(
     let mut failures = Vec::new();
     for service in &project.services {
         if let Err(error) = start_service_inner(app, state, project_id, &service.id) {
-            failures.push(format!("{}: {error}", service.name));
+            failures.push(ServiceFailure {
+                service: service.name.clone(),
+                error,
+            });
         }
     }
-    finish_batch("Start all", failures)?;
+    finish_batch(failures)?;
     get_project_runtime(state, project_id)
 }
 
@@ -196,10 +211,13 @@ pub fn stop_project(
     let mut failures = Vec::new();
     for service in project.services.iter().rev() {
         if let Err(error) = stop_service_inner(app, state, project_id, &service.id, true) {
-            failures.push(format!("{}: {error}", service.name));
+            failures.push(ServiceFailure {
+                service: service.name.clone(),
+                error,
+            });
         }
     }
-    finish_batch("Stop all", failures)?;
+    finish_batch(failures)?;
     get_project_runtime(state, project_id)
 }
 
@@ -237,14 +255,11 @@ pub fn clear_service_runtime(state: &AppState, project_id: &str, affected: &[&st
     }
 }
 
-fn finish_batch(command: &str, failures: Vec<String>) -> AppResult<()> {
+fn finish_batch(failures: Vec<ServiceFailure>) -> AppResult<()> {
     if failures.is_empty() {
         Ok(())
     } else {
-        Err(AppError::CommandFailed {
-            command: command.into(),
-            message: failures.join("\n"),
-        })
+        Err(AppError::ServiceFailures(failures))
     }
 }
 
@@ -288,31 +303,30 @@ fn start_service_inner(
         return Ok(current);
     }
 
-    let is_docker = docker_service::is_compose_up(&service.command);
+    let is_docker = docker_service::is_managed(&service.command);
     let cwd =
-        resolve_working_directory(&project.path, service.cwd.as_deref()).map_err(|error| {
+        resolve_working_directory(&project.path, service.cwd.as_deref()).inspect_err(|error| {
             let mode = if is_docker {
                 RuntimeMode::Docker
             } else {
                 RuntimeMode::Process
             };
             let mut failed = runtime_state(&service, ServiceStatus::Error, mode);
-            failed.error = Some(error.to_string());
+            failed.error = Some(error.reason());
             set_runtime_state(app, state, project_id, failed);
-            error
         })?;
     if is_docker && !docker_service::targets_entire_project(&service.command) {
-        match docker_service::requested_services_running(&service.command, &cwd) {
-            Ok(true) => {
+        match docker_service::status(&service.command, &cwd) {
+            Ok(DockerState::Running) => {
                 let mut running =
                     runtime_state(&service, ServiceStatus::Running, RuntimeMode::Docker);
                 running.port_status = port_status(service.port)?;
                 set_runtime_state(app, state, project_id, running.clone());
                 return Ok(running);
             }
-            Ok(false) => {}
+            Ok(DockerState::Stopped | DockerState::Partial) => {}
             Err(error) => {
-                let failed = error.to_string();
+                let failed = error.reason();
                 let mut error_state =
                     runtime_state(&service, ServiceStatus::Error, RuntimeMode::Docker);
                 error_state.error = Some(failed.clone());
@@ -326,7 +340,7 @@ fn start_service_inner(
         if let Err(error) = port_service::ensure_available(port) {
             let mut failed = runtime_state(&service, ServiceStatus::Error, RuntimeMode::Process);
             failed.port_status = Some(PortStatus::Occupied);
-            failed.error = Some(error.to_string());
+            failed.error = Some(error.reason());
             set_runtime_state(app, state, project_id, failed);
             return Err(error);
         }
@@ -336,20 +350,30 @@ fn start_service_inner(
         let starting = runtime_state(&service, ServiceStatus::Starting, RuntimeMode::Docker);
         set_runtime_state(app, state, project_id, starting);
         let started = match docker_service::start(&service.command, &cwd)
-            .and_then(|_| docker_service::requested_services_running(&service.command, &cwd))
+            .and_then(|_| docker_service::status(&service.command, &cwd))
         {
             Ok(started) => started,
             Err(error) => {
                 let mut failed = runtime_state(&service, ServiceStatus::Error, RuntimeMode::Docker);
-                failed.error = Some(error.to_string());
+                failed.error = Some(error.reason());
                 set_runtime_state(app, state, project_id, failed);
                 return Err(error);
             }
         };
-        if !started {
-            let message =
-                "Docker Compose completed, but not all requested services are running.".to_string();
-            let mut failed = runtime_state(&service, ServiceStatus::Error, RuntimeMode::Docker);
+        if started != DockerState::Running {
+            let (status, message) = if started == DockerState::Partial {
+                (
+                    ServiceStatus::Partial,
+                    "Only some requested containers are running.",
+                )
+            } else {
+                (
+                    ServiceStatus::Error,
+                    "Docker completed, but no requested containers are running.",
+                )
+            };
+            let message = message.to_string();
+            let mut failed = runtime_state(&service, status, RuntimeMode::Docker);
             failed.error = Some(message.clone());
             set_runtime_state(app, state, project_id, failed);
             return Err(AppError::CommandFailed {
@@ -367,7 +391,7 @@ fn start_service_inner(
         Ok(child) => child,
         Err(error) => {
             let mut failed = runtime_state(&service, ServiceStatus::Error, RuntimeMode::Process);
-            failed.error = Some(error.to_string());
+            failed.error = Some(error.reason());
             set_runtime_state(app, state, project_id, failed);
             return Err(error);
         }
@@ -489,7 +513,7 @@ fn stop_service_inner(
         if let Err(error) = result {
             let mut failed = current;
             failed.status = ServiceStatus::Error;
-            failed.error = Some(error.to_string());
+            failed.error = Some(error.reason());
             if let Ok(mut guard) = state.inner.lock() {
                 if guard.processes.contains_key(&service_key) {
                     guard.runtime.insert(service_key, failed.clone());
@@ -502,15 +526,10 @@ fn stop_service_inner(
         return Ok(get_service_runtime(state, project_id, &service));
     }
 
-    if docker_service::is_compose_up(&service.command) {
+    if docker_service::is_managed(&service.command) {
         let cwd = resolve_working_directory(&project.path, service.cwd.as_deref())?;
         let down = explicit && docker_service::targets_entire_project(&service.command);
-        if !down && !docker_service::is_running(&service.command, &cwd)? {
-            return Ok(current);
-        }
-        let mut stopping = current.clone();
-        stopping.status = ServiceStatus::Stopping;
-        stopping.error = None;
+        let stopping = runtime_state(&service, ServiceStatus::Stopping, RuntimeMode::Docker);
         set_runtime_state(app, state, project_id, stopping);
         match docker_service::stop(&service.command, &cwd, down) {
             Ok(()) => {
@@ -523,7 +542,7 @@ fn stop_service_inner(
             Err(error) => {
                 let mut failed = current;
                 failed.status = ServiceStatus::Error;
-                failed.error = Some(error.to_string());
+                failed.error = Some(error.reason());
                 set_runtime_state(app, state, project_id, failed);
                 return Err(error);
             }
@@ -916,16 +935,17 @@ fn port_status(port: Option<u16>) -> AppResult<Option<PortStatus>> {
 }
 
 fn spawn_process(command: &str, cwd: &Path) -> AppResult<Child> {
-    service_command(command, cwd)?
-        .spawn()
-        .map_err(|error| AppError::CommandFailed {
-            command: command.into(),
-            message: if error.kind() == std::io::ErrorKind::NotFound {
-                format!("Executable not found on PATH: {command}")
-            } else {
-                error.to_string()
-            },
-        })
+    let mut process = service_command(command, cwd)?;
+    process.spawn().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            AppError::MissingExecutable(process.get_program().to_string_lossy().into_owned())
+        } else {
+            AppError::CommandFailed {
+                command: command.into(),
+                message: error.to_string(),
+            }
+        }
+    })
 }
 
 fn service_command(command: &str, cwd: &Path) -> AppResult<Command> {
@@ -1007,7 +1027,46 @@ pub(crate) fn tokenize_command(command: &str) -> AppResult<Vec<String>> {
     if started {
         tokens.push(current);
     }
+    #[cfg(windows)]
+    {
+        // Accept the PowerShell call operator without executing a shell script.
+        if tokens.first().is_some_and(|token| token == "&") {
+            tokens.remove(0);
+            if tokens.is_empty() {
+                return Err(AppError::InvalidCommand("Missing program after &".into()));
+            }
+        }
+        if let Some(program) = tokens.first_mut() {
+            *program = expand_program_path(program)?;
+        }
+    }
     Ok(tokens)
+}
+
+#[cfg(windows)]
+fn expand_program_path(program: &str) -> AppResult<String> {
+    // Only resolve the executable prefix; arguments remain literal, including $ and %.
+    let (name, suffix) = if program
+        .get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("$env:"))
+    {
+        let rest = &program[5..];
+        rest.split_at(rest.find(['/', '\\']).unwrap_or(rest.len()))
+    } else if let Some(pair) = program.strip_prefix('%').and_then(|s| s.split_once('%')) {
+        pair
+    } else {
+        return Ok(program.into());
+    };
+    if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+        return Err(AppError::InvalidCommand(
+            "Invalid program path variable".into(),
+        ));
+    }
+    let value = std::env::var(name)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::InvalidCommand(format!("Missing environment variable: {name}")))?;
+    Ok(format!("{value}{suffix}"))
 }
 
 fn windows_program(program: &str) -> String {
@@ -1042,6 +1101,38 @@ fn chrono_like_timestamp() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn service_accepts_windows_call_operator_and_path_variables() {
+        let cwd = std::env::current_dir().unwrap();
+        for command in [
+            r#"& "$env:SystemRoot\System32\whoami.exe" /user"#,
+            r#""%SystemRoot%\System32\whoami.exe" /user"#,
+        ] {
+            let process = service_command(command, &cwd).unwrap();
+            assert!(Path::new(process.get_program()).is_file());
+            assert_eq!(process.get_args().collect::<Vec<_>>(), ["/user"]);
+        }
+        let mut child = spawn_process(
+            r#"& "$env:SystemRoot\System32\cmd.exe" /d /c echo ready"#,
+            &cwd,
+        )
+        .unwrap();
+        assert!(child.wait().unwrap().success());
+        let mut line = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut line)
+            .unwrap();
+        assert_eq!(line.trim(), "ready");
+        assert!(service_command("&", &cwd).is_err());
+        assert!(
+            service_command(r#""$env:LAUNCHYARD_MISSING_PATH_TEST\program.exe""#, &cwd).is_err()
+        );
+    }
 
     #[test]
     fn service_lifecycle_tracks_real_child_and_releases_port() {
